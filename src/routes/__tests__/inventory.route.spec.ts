@@ -4,8 +4,10 @@ import { fileURLToPath } from 'node:url';
 import Fastify from 'fastify';
 import type { DatabaseAdapter, QueryCondition, QueryResult } from '../../db/adapter.interface.js';
 import type { InventoryResourceConfig } from '../../config/config.types.js';
+import { normalizeStatusValue } from '../../mapping/field-mapper.js';
 import { registerInventoryRoutes } from '../inventory.route.js';
 import { suggestFilterableColumns } from '../../setup/suggest.js';
+import { parseZoneLessTimestampAsUtc } from '../../db/postgres.adapter.js';
 
 function createMockDbAdapter(overrides: Partial<DatabaseAdapter> = {}): DatabaseAdapter {
   return {
@@ -333,6 +335,102 @@ describe('inventory routes', () => {
       }
     },
   );
+
+  it('GET /inventory keeps an exact non-ASCII Active alias visible under ACTIVE and absent under DRAFT (#40409)', async () => {
+    const dottedI = 'İLANDA';
+    const config: InventoryResourceConfig = {
+      ...testConfig,
+      fields: { ...testConfig.fields, status: 'availability' },
+      filterableColumns: {
+        ...testConfig.filterableColumns,
+        status: { column: 'availability', type: 'string' },
+      },
+      statusValues: { ACTIVE: [dottedI, 'ACTIVE'] },
+      unknownStatusPolicy: 'DRAFT',
+    };
+    const rows = [
+      {
+        id: 'dotted',
+        name: 'Dotted I listing',
+        price: 10,
+        availability: dottedI,
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'ascii',
+        name: 'Ascii listing',
+        price: 10,
+        availability: 'Active',
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+    ];
+    const mockAdapter = createMockDbAdapter({
+      query: vi.fn().mockImplementation(async (_table: string, conditions: QueryCondition[]) => {
+        const statusCondition = conditions.find(
+          (condition) =>
+            condition.column === 'availability' &&
+            (condition.operator === 'IN' || condition.operator === 'NOT IN'),
+        );
+        let matches = rows;
+        if (statusCondition) {
+          const folded = new Set(
+            (statusCondition.value as string[]).map((value) => normalizeStatusValue(value)),
+          );
+          matches = rows.filter((row) => {
+            const key = normalizeStatusValue(row.availability);
+            return statusCondition.operator === 'IN' ? folded.has(key) : !folded.has(key);
+          });
+        }
+        return { rows: matches, total: matches.length };
+      }),
+    });
+    const app = Fastify();
+    registerInventoryRoutes(app, { dbAdapter: mockAdapter, resourceConfig: config });
+
+    const active = await app.inject({ method: 'GET', url: '/inventory?filter.status=ACTIVE' });
+    expect(active.statusCode).toBe(200);
+    expect(active.json().items.map((item: { externalId: string }) => item.externalId)).toEqual([
+      'dotted',
+      'ascii',
+    ]);
+    expect(active.json().items.every((item: { status: string }) => item.status === 'ACTIVE')).toBe(
+      true,
+    );
+    expect(mockAdapter.query).toHaveBeenCalledWith(
+      'Product',
+      expect.arrayContaining([
+        expect.objectContaining({
+          column: 'availability',
+          operator: 'IN',
+          value: [dottedI, 'ACTIVE'],
+        }),
+      ]),
+      expect.anything(),
+      expect.anything(),
+      undefined,
+      expect.anything(),
+    );
+
+    const draft = await app.inject({ method: 'GET', url: '/inventory?filter.status=DRAFT' });
+    expect(draft.statusCode).toBe(200);
+    expect(draft.json().items).toEqual([]);
+    expect(mockAdapter.query).toHaveBeenCalledWith(
+      'Product',
+      expect.arrayContaining([
+        expect.objectContaining({
+          column: 'availability',
+          operator: 'NOT IN',
+          value: [dottedI, 'ACTIVE'],
+        }),
+      ]),
+      expect.anything(),
+      expect.anything(),
+      undefined,
+      expect.anything(),
+    );
+
+    await app.close();
+  });
 
   it('GET /inventory reports unsupported filters and still queries configured filters', async () => {
     const mockAdapter = createMockDbAdapter();
@@ -1642,4 +1740,124 @@ describe('inventory routes', () => {
 
     await app.close();
   });
+
+  async function withProcessTimeZone<T>(timeZone: string, fn: () => Promise<T> | T): Promise<T> {
+    const previous = process.env.TZ;
+    process.env.TZ = timeZone;
+    try {
+      return await fn();
+    } finally {
+      if (previous === undefined) delete process.env.TZ;
+      else process.env.TZ = previous;
+    }
+  }
+
+  function zoneLessUpdatedAt(clock: string): Date {
+    const parsed = parseZoneLessTimestampAsUtc(clock);
+    if (!(parsed instanceof Date)) {
+      throw new Error(`expected Date for zone-less timestamp ${clock}`);
+    }
+    return parsed;
+  }
+
+  it.each(['Asia/Riyadh', 'America/New_York'] as const)(
+    'GET /inventory cutoff matches published zone-less updatedAt under TZ=%s (#40408)',
+    async (timeZone) => {
+      await withProcessTimeZone(timeZone, async () => {
+        const rows = [
+          {
+            id: '11',
+            name: 'Before checkpoint',
+            price: 1,
+            updatedAt: zoneLessUpdatedAt('2026-11-28 11:00:00'),
+          },
+          {
+            id: '12',
+            name: 'On checkpoint',
+            price: 1,
+            updatedAt: zoneLessUpdatedAt('2026-11-28 12:00:00'),
+          },
+          {
+            id: '14',
+            name: 'Fourteen',
+            price: 1,
+            updatedAt: zoneLessUpdatedAt('2026-11-28 14:00:00'),
+          },
+          {
+            id: '16',
+            name: 'Sixteen',
+            price: 1,
+            updatedAt: zoneLessUpdatedAt('2026-11-28 16:00:00'),
+          },
+        ];
+        const query = vi.fn().mockImplementation((_table: string, conditions: QueryCondition[]) => {
+          const cutoff = conditions.find(
+            (condition) => condition.column === 'updatedAt' && condition.operator === '>=',
+          );
+          const cutoffValue = cutoff?.value;
+          const cutoffMs = typeof cutoffValue === 'string' ? Date.parse(cutoffValue) : Number.NaN;
+          const matched = Number.isFinite(cutoffMs)
+            ? rows.filter(
+                (row) => row.updatedAt instanceof Date && row.updatedAt.getTime() >= cutoffMs,
+              )
+            : rows;
+          return { rows: matched, total: matched.length };
+        });
+        const app = Fastify();
+        registerInventoryRoutes(app, {
+          dbAdapter: createMockDbAdapter({ query }),
+          resourceConfig: testConfig,
+        });
+
+        const published = await app.inject({ method: 'GET', url: '/inventory' });
+        expect(published.statusCode).toBe(200);
+        expect(
+          published.json().items.map((item: { externalId: string; updatedAt: string }) => ({
+            externalId: item.externalId,
+            updatedAt: item.updatedAt,
+          })),
+        ).toEqual([
+          { externalId: '11', updatedAt: '2026-11-28T11:00:00.000Z' },
+          { externalId: '12', updatedAt: '2026-11-28T12:00:00.000Z' },
+          { externalId: '14', updatedAt: '2026-11-28T14:00:00.000Z' },
+          { externalId: '16', updatedAt: '2026-11-28T16:00:00.000Z' },
+        ]);
+
+        const onCheckpoint = published
+          .json()
+          .items.find((item: { externalId: string }) => item.externalId === '12') as {
+          updatedAt: string;
+        };
+        const atPublishedCheckpoint = await app.inject({
+          method: 'GET',
+          url: `/inventory?updatedSince=${encodeURIComponent(onCheckpoint.updatedAt)}`,
+        });
+        expect(atPublishedCheckpoint.statusCode).toBe(200);
+        expect(
+          atPublishedCheckpoint.json().items.map((item: { externalId: string }) => item.externalId),
+        ).toEqual(['12', '14', '16']);
+
+        const noonCutoff = await app.inject({
+          method: 'GET',
+          url: '/inventory?updatedSince=2026-11-28T12:00:00Z',
+        });
+        expect(
+          noonCutoff.json().items.map((item: { externalId: string }) => item.externalId),
+        ).toEqual(['12', '14', '16']);
+
+        const afternoonCutoff = await app.inject({
+          method: 'GET',
+          url: '/inventory?updatedSince=2026-11-28T15:00:00Z',
+        });
+        expect(
+          afternoonCutoff.json().items.map((item: { externalId: string; updatedAt: string }) => ({
+            externalId: item.externalId,
+            updatedAt: item.updatedAt,
+          })),
+        ).toEqual([{ externalId: '16', updatedAt: '2026-11-28T16:00:00.000Z' }]);
+
+        await app.close();
+      });
+    },
+  );
 });

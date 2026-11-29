@@ -613,14 +613,9 @@ describe('verifyUniqueListingIdColumn', () => {
       await expect(
         verifyUniqueListingIdColumn(db as never, 'catalog', 'products', 'tenant_id'),
       ).rejects.toThrow('duplicate or blank values');
-      expect(db.raw).toHaveBeenCalledWith(expect.stringContaining('HAVING COUNT(*) > 1'), [
-        'tenant_id',
-        'catalog',
-        'products',
-        'tenant_id',
-        'tenant_id',
-        'tenant_id',
-      ]);
+      expect(db.raw).toHaveBeenCalledWith(
+        expect.stringMatching(/FROM "catalog"\."products" GROUP BY "tenant_id"\s+HAVING COUNT/),
+      );
     },
   );
 
@@ -640,25 +635,47 @@ describe('verifyUniqueListingIdColumn', () => {
   });
 });
 
-describe('a `?` in a column name reaches knex as a literal (#36834)', () => {
-  /** What the pg client sends once knex has expanded `??` and rewritten `?`. */
-  async function wireSql(call: [string, unknown[]]): Promise<{ sql: string; count: number }> {
-    const { default: realKnex } = await vi.importActual<typeof import('knex')>('knex');
-    const db = realKnex({ client: 'pg' });
-    const compiled = db.raw(call[0], call[1] as never).toSQL();
-    return {
-      sql: (db.client as unknown as { positionBindings: (s: string) => string }).positionBindings(
-        compiled.sql,
-      ),
-      count: compiled.bindings.length,
-    };
-  }
+/** What the pg client sends once knex has expanded bindings and rewritten `?`. */
+async function wireSql(call: [string, unknown[]?]): Promise<{ sql: string; count: number }> {
+  const { default: realKnex } = await vi.importActual<typeof import('knex')>('knex');
+  const db = realKnex({ client: 'pg' });
+  const compiled = db.raw(call[0], (call[1] ?? []) as never).toSQL();
+  return {
+    sql: (db.client as unknown as { positionBindings: (s: string) => string }).positionBindings(
+      compiled.sql,
+    ),
+    count: compiled.bindings.length,
+  };
+}
 
+describe('setup queries keep each configured name as one identifier (#40410)', () => {
+  it.each([
+    ['public', 'retail as products', 'listed as of'],
+    ['public', 'retail.products', 'id.key'],
+    ['shop as archive', 'Retail AS Products', 'ID AS key'],
+    ['why?', 'price?list', 'state.code?'],
+  ])('reads schema %j, table %j and column %j', async (schema, table, column) => {
+    const db = { raw: vi.fn().mockResolvedValue({ rows: [] }) };
+    await verifyUniqueListingIdColumn(db as never, schema, table, column);
+    await sampleUpdatedAtValue(db as never, schema, table, column);
+
+    for (const call of db.raw.mock.calls as Array<[string, unknown[]?]>) {
+      const wire = await wireSql(call);
+      expect(wire.count).toBe(0);
+      expect(wire.sql).toContain(`SELECT "${column}" AS `);
+      expect(wire.sql).toContain(`FROM "${schema}"."${table}" `);
+      expect(wire.sql).toContain(`"${column}" IS `);
+    }
+    expect(db.raw).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('a `?` in a column name reaches knex as a literal (#36834)', () => {
   it('keeps the unique-id check on the named column', async () => {
     const db = { raw: vi.fn().mockResolvedValue({ rows: [] }) };
     await verifyUniqueListingIdColumn(db as never, 'catalog', 'products', 'Sku?');
 
-    const wire = await wireSql(db.raw.mock.calls[0] as [string, unknown[]]);
+    const wire = await wireSql(db.raw.mock.calls[0] as [string, unknown[]?]);
     expect(wire.count).toBe(0);
     expect(wire.sql).toContain('SELECT "Sku?" AS value FROM "catalog"."products" GROUP BY "Sku?"');
     expect(wire.sql).toContain('HAVING COUNT(*) > 1 OR "Sku?" IS NULL OR BTRIM("Sku?"::text)');
@@ -670,7 +687,7 @@ describe('a `?` in a column name reaches knex as a literal (#36834)', () => {
       sampleUpdatedAtValue(db as never, 'catalog', 'products', 'Updated?'),
     ).resolves.toBe(1710000000);
 
-    const wire = await wireSql(db.raw.mock.calls[0] as [string, unknown[]]);
+    const wire = await wireSql(db.raw.mock.calls[0] as [string, unknown[]?]);
     expect(wire.count).toBe(0);
     expect(wire.sql).toContain('SELECT "Updated?" AS "value" FROM "catalog"."products"');
     expect(wire.sql).toContain('WHERE "Updated?" IS NOT NULL LIMIT 1');
@@ -3436,6 +3453,8 @@ describe('runWizard', () => {
   it("samples image type values ordered by the relation table's primary key, so a type only on recently-inserted rows is still offered for the images filter (#27231)", async () => {
     const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
     const previousDirectory = process.cwd();
+    // Knex would parse this child table name as an alias of `car.image` (#40410).
+    const imageTable = 'car.image as of';
 
     vi.clearAllMocks();
 
@@ -3490,8 +3509,9 @@ describe('runWizard', () => {
       if (message.startsWith('Which columns should be searchable')) {
         return Promise.resolve(['title']);
       }
-      if (message.startsWith('Select columns from Image')) return Promise.resolve(['url', 'type']);
-      if (message.startsWith('Which "type" values on Image')) {
+      if (message.startsWith(`Select columns from ${imageTable}`))
+        return Promise.resolve(['url', 'type']);
+      if (message.startsWith(`Which "type" values on ${imageTable}`)) {
         return Promise.resolve(['gallery', 'featured']);
       }
       return Promise.resolve([]);
@@ -3512,7 +3532,7 @@ describe('runWizard', () => {
             ],
           },
           {
-            name: 'Image',
+            name: imageTable,
             kind: 'table',
             rowCount: 500,
             columns: [
@@ -3526,7 +3546,7 @@ describe('runWizard', () => {
         foreignKeys: [
           {
             constraintName: 'Image_carId_fkey',
-            fromTable: 'Image',
+            fromTable: imageTable,
             fromColumn: 'carId',
             toTable: 'Car',
             toColumn: 'id',
@@ -3540,9 +3560,15 @@ describe('runWizard', () => {
       process.chdir(directory);
       await runWizard();
 
+      expect(db.raw).toHaveBeenCalledWith(
+        expect.stringContaining(
+          `FROM "merchant_data"."${imageTable}" WHERE "type" IS NOT NULL ORDER BY "id" DESC`,
+        ),
+        expect.anything(),
+      );
       expect(promptMocks.checkbox).toHaveBeenCalledWith(
         expect.objectContaining({
-          message: expect.stringContaining('Which "type" values on Image'),
+          message: expect.stringContaining(`Which "type" values on ${imageTable}`),
           choices: expect.arrayContaining([expect.objectContaining({ value: 'featured' })]),
         }),
       );
@@ -3550,7 +3576,7 @@ describe('runWizard', () => {
         join(directory, 'connector.config.yml'),
         join(directory, '.env'),
       );
-      expect(config.resources.inventory.relations?.['Image__carId']?.filter).toBe(
+      expect(config.resources.inventory.relations?.[`${imageTable}__carId`]?.filter).toBe(
         `"type" = 'gallery' OR "type" = 'featured'`,
       );
     } finally {
@@ -5816,8 +5842,8 @@ describe('runWizard', () => {
         expect(epochPrompt?.default).toBe(epoch);
         expect(epochPrompt?.message).toContain(`Sampled value: ${Number(raw)}.`);
         expect(db.raw).toHaveBeenCalledWith(
-          'SELECT ?? AS "value" FROM ??.?? WHERE ?? IS NOT NULL LIMIT 1',
-          ['updated_at', 'merchant_data', 'available_products', 'updated_at'],
+          'SELECT "updated_at" AS "value" FROM "merchant_data"."available_products" ' +
+            'WHERE "updated_at" IS NOT NULL LIMIT 1',
         );
         expect(
           mapRowToInventoryItem(
@@ -5873,14 +5899,9 @@ describe('runWizard', () => {
     try {
       process.chdir(directory);
       await expect(runWizard()).rejects.toThrow('duplicate or blank values');
-      expect(db.raw).toHaveBeenCalledWith(expect.stringContaining('HAVING COUNT(*) > 1'), [
-        'sku',
-        'merchant_data',
-        'products',
-        'sku',
-        'sku',
-        'sku',
-      ]);
+      expect(db.raw).toHaveBeenCalledWith(
+        expect.stringMatching(/FROM "merchant_data"\."products" GROUP BY "sku"\s+HAVING COUNT/),
+      );
       expect(resourceProbeMocks.probeInventoryResource).not.toHaveBeenCalled();
       expect(existsSync(join(directory, '.env'))).toBe(false);
       expect(existsSync(join(directory, 'connector.config.yml'))).toBe(false);
@@ -6683,6 +6704,8 @@ describe('runWizard', () => {
   it('maps a status column in a non-public schema without an unqualified read', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
     const previousDirectory = process.cwd();
+    // Knex would parse this name as table `retail` with an alias (#40410).
+    const tableName = 'retail as products';
     const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
 
     vi.clearAllMocks();
@@ -6717,7 +6740,7 @@ describe('runWizard', () => {
     ]);
     promptMocks.select.mockImplementation(({ message }: { message: string }) => {
       if (message.startsWith('Database type')) return Promise.resolve('postgres');
-      if (message.startsWith('Which table contains')) return Promise.resolve('products');
+      if (message.startsWith('Which table contains')) return Promise.resolve(tableName);
       if (message.startsWith('Which column is the unique listing id')) {
         return Promise.resolve('id');
       }
@@ -6755,7 +6778,7 @@ describe('runWizard', () => {
       result: {
         tables: [
           {
-            name: 'products',
+            name: tableName,
             kind: 'table',
             rowCount: 100,
             columns: [
@@ -6786,11 +6809,10 @@ describe('runWizard', () => {
         expect.anything(),
       );
       expect(db.raw).toHaveBeenCalledWith(
-        expect.stringContaining('SELECT DISTINCT "value" FROM (SELECT ?? AS "value"'),
+        expect.stringContaining(
+          `SELECT DISTINCT "value" FROM (SELECT "status" AS "value" FROM "catalog"."${tableName}" ORDER BY`,
+        ),
         [
-          'status',
-          'catalog',
-          'products',
           STATUS_VALUE_SCAN_LIMIT,
           // One past the prompt cap, so an overflowing column is detectable.
           STATUS_VALUE_PROMPT_LIMIT + 1,
@@ -6837,7 +6859,7 @@ describe('runWizard', () => {
       expect(inventory).not.toHaveProperty('updatedAtColumn');
       expect(consoleLog).toHaveBeenCalledWith(
         expect.stringContaining(
-          'CREATE INDEX CONCURRENTLY kasbly_connector_sort_idx ON "catalog"."products" ' +
+          `CREATE INDEX CONCURRENTLY kasbly_connector_sort_idx ON "catalog"."${tableName}" ` +
             '("id" DESC NULLS LAST);',
         ),
       );

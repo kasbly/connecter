@@ -10,6 +10,7 @@ import {
   mapRowToInventoryItem,
   normalizeImageUrls,
   normalizeListingUrl,
+  normalizeStatusValue,
   resolveColumnValue,
   resolveInventoryStatus,
   toStatusValueToken,
@@ -438,6 +439,30 @@ describe('mapRowToInventoryItem', () => {
     // leftover must still resolve, not only a space (#35432).
     expect(resolveInventoryStatus('active\r', undefined)).toBe('ACTIVE');
     expect(resolveInventoryStatus('active\u00A0', undefined)).toBe('ACTIVE');
+  });
+
+  it('folds dotted capital I the same way PostgreSQL lower() does (#40409)', () => {
+    // JS `toLowerCase()` of U+0130 is i + combining dot; PG `lower()` is i.
+    expect('İLANDA'.toLowerCase()).toBe('i\u0307landa');
+    expect(normalizeStatusValue('İLANDA')).toBe('ilanda');
+    expect(normalizeStatusValue('i\u0307landa')).toBe('ilanda');
+    expect(normalizeStatusValue('ACTIVE')).toBe('active');
+
+    const statusValues: StatusValuesConfig = { ACTIVE: ['İLANDA', 'ACTIVE'] };
+    expect(resolveInventoryStatus('İLANDA', statusValues)).toBe('ACTIVE');
+    expect(resolveInventoryStatus('Active', statusValues)).toBe('ACTIVE');
+    expect(
+      mapRowToInventoryItem(
+        { id: '1', title: 'Dotted I', price: 100, availability: 'İLANDA' },
+        {
+          ...baseConfig,
+          fields: { ...baseConfig.fields, status: 'availability' },
+          statusValues,
+          unknownStatusPolicy: 'DRAFT',
+        },
+        new Map(),
+      ).status,
+    ).toBe('ACTIVE');
   });
 
   it('agrees with the filter direction on a statusValues block that omits ACTIVE', () => {

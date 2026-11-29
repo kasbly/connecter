@@ -440,10 +440,11 @@ export function buildQuery(params: RawQueryParams, config: InventoryResourceConf
     conditions.push({
       column: config.updatedAtColumn,
       operator: '>=',
-      // DATE columns keep this ISO string (time included): the adapter promotes
-      // DATE to midnight UTC so PostgreSQL does not drop the cutoff's time
-      // (#38180). Timestamp / timestamptz keep the same ISO bind. Epoch columns
-      // keep fractional Unix seconds; the adapter casts a non-integer bound to
+      // DATE and zone-less timestamp columns keep this ISO string: the adapter
+      // promotes both to UTC so PostgreSQL does not drop the cutoff's time
+      // (#38180) or compare a UTC clock against a zone-less source clock
+      // (#40408). timestamptz keeps the same ISO bind. Epoch columns keep
+      // fractional Unix seconds; the adapter casts a non-integer bound to
       // numeric so bigint columns do not reject the parameter.
       value: config.updatedAtEpoch
         ? toEpochUpdatedSinceBound(updatedSince, config.updatedAtEpoch)

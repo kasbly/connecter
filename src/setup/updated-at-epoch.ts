@@ -1,6 +1,10 @@
 import type { Knex } from 'knex';
 
-import { escapeRawFragmentPlaceholders } from '../db/postgres.adapter.js';
+import {
+  escapeRawFragmentPlaceholders,
+  qualifiedTable,
+  quoteIdentifier,
+} from '../db/postgres.adapter.js';
 
 /** Unix seconds sit below 1e12; JavaScript/Java millisecond epochs do not. */
 function inferUpdatedAtEpoch(sample: number): 's' | 'ms' {
@@ -55,9 +59,10 @@ export async function sampleUpdatedAtValue(
   column: string,
 ): Promise<number | undefined> {
   try {
+    const quotedColumn = escapeRawFragmentPlaceholders(quoteIdentifier(column));
     const result = await db.raw<{ rows: Array<{ value: unknown }> }>(
-      `SELECT ?? AS "value" FROM ??.?? WHERE ?? IS NOT NULL LIMIT 1`,
-      [escapeRawFragmentPlaceholders(column), schema, table, escapeRawFragmentPlaceholders(column)],
+      `SELECT ${quotedColumn} AS "value" FROM ${qualifiedTable(schema, table)} ` +
+        `WHERE ${quotedColumn} IS NOT NULL LIMIT 1`,
     );
     return parseEpochSample(result.rows[0]?.value);
   } catch (error) {

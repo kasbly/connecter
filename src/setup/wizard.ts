@@ -76,7 +76,11 @@ import {
   isTransientProbeError,
   probeInventoryResource,
 } from '../routes/health.route.js';
-import { buildOrderByClause, escapeRawFragmentPlaceholders } from '../db/postgres.adapter.js';
+import {
+  buildOrderByClause,
+  escapeRawFragmentPlaceholders,
+  qualifiedTable,
+} from '../db/postgres.adapter.js';
 import { getDefaultSort } from '../mapping/query-builder.js';
 import { getUpdatedAtEpochPrompt, sampleUpdatedAtValue } from './updated-at-epoch.js';
 
@@ -263,15 +267,9 @@ async function collectStatusValues(
   // the column overflows the cap, and without it the warning below can never fire.
   // NULL and empty cells stay in the sample so an all-blank column is still offered.
   const result = await db.raw<{ rows: Array<{ value: unknown }> }>(
-    `SELECT DISTINCT "value" FROM (SELECT ?? AS "value" FROM ??.?? ORDER BY ${orderByClause} LIMIT ?) AS "sampled_rows" LIMIT ?`,
-    [
-      // Knex rewrites a `?` inside a `??` identifier into a binding, so escape it (#36834).
-      escapeRawFragmentPlaceholders(column),
-      schema,
-      table,
-      STATUS_VALUE_SCAN_LIMIT,
-      STATUS_VALUE_PROMPT_LIMIT + 1,
-    ],
+    `SELECT DISTINCT "value" FROM (SELECT ${escapeRawFragmentPlaceholders(quoteIfNeeded(column))} AS "value" ` +
+      `FROM ${qualifiedTable(schema, table)} ORDER BY ${orderByClause} LIMIT ?) AS "sampled_rows" LIMIT ?`,
+    [STATUS_VALUE_SCAN_LIMIT, STATUS_VALUE_PROMPT_LIMIT + 1],
   );
   const distinctValues = Array.from(
     new Set(result.rows.map((row) => toStatusValueToken(row.value))),
@@ -392,16 +390,11 @@ async function collectDistinctColumnValues(
   const orderByClause = orderColumn
     ? `ORDER BY ${escapeRawFragmentPlaceholders(quoteIfNeeded(orderColumn))} DESC `
     : '';
+  const quotedColumn = escapeRawFragmentPlaceholders(quoteIfNeeded(column));
   const result = await db.raw<{ rows: Array<{ value: unknown }> }>(
-    `SELECT DISTINCT "value" FROM (SELECT ?? AS "value" FROM ??.?? WHERE ?? IS NOT NULL ${orderByClause}LIMIT ?) AS "sampled_rows" LIMIT ?`,
-    [
-      escapeRawFragmentPlaceholders(column),
-      schema,
-      table,
-      escapeRawFragmentPlaceholders(column),
-      IMAGE_TYPE_VALUE_SCAN_LIMIT,
-      IMAGE_TYPE_VALUE_PROMPT_LIMIT + 1,
-    ],
+    `SELECT DISTINCT "value" FROM (SELECT ${quotedColumn} AS "value" FROM ${qualifiedTable(schema, table)} ` +
+      `WHERE ${quotedColumn} IS NOT NULL ${orderByClause}LIMIT ?) AS "sampled_rows" LIMIT ?`,
+    [IMAGE_TYPE_VALUE_SCAN_LIMIT, IMAGE_TYPE_VALUE_PROMPT_LIMIT + 1],
   );
   return Array.from(new Set(result.rows.map((row) => String(row.value)))).sort();
 }
@@ -527,15 +520,10 @@ export async function verifyUniqueListingIdColumn(
 ): Promise<void> {
   // The setup pool enforces its existing statement timeout. Fail closed if the
   // merchant cannot prove uniqueness within it; sampling alone cannot prove it.
+  const quotedColumn = escapeRawFragmentPlaceholders(quoteIfNeeded(column));
   const result = await db.raw<{ rows: Array<{ value: unknown }> }>(
-    `SELECT ?? AS value FROM ??.?? GROUP BY ??
-     HAVING COUNT(*) > 1 OR ?? IS NULL OR BTRIM(??::text) = '' LIMIT 1`,
-    [
-      escapeRawFragmentPlaceholders(column),
-      schema,
-      table,
-      ...Array.from({ length: 3 }, () => escapeRawFragmentPlaceholders(column)),
-    ],
+    `SELECT ${quotedColumn} AS value FROM ${qualifiedTable(schema, table)} GROUP BY ${quotedColumn}
+     HAVING COUNT(*) > 1 OR ${quotedColumn} IS NULL OR BTRIM(${quotedColumn}::text) = '' LIMIT 1`,
   );
   if (result.rows.length > 0) {
     throw new Error(

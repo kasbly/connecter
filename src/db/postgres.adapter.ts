@@ -1,4 +1,5 @@
 import knex, { type Knex } from 'knex';
+import pg from 'pg';
 import type { DatabaseConfig } from '../config/config.types.js';
 import type {
   DatabaseAdapter,
@@ -13,12 +14,44 @@ import type {
   ColumnInfo,
 } from './adapter.interface.js';
 import {
+  normalizeStatusValue,
   relationKey,
   STATUS_VALUE_BTRIM_CHARS_SQL,
-  trimStatusValue,
+  statusValueCaseFoldSql,
 } from '../mapping/field-mapper.js';
 import { isoTextInstantExpression, isTextColumnExpression } from '../mapping/instant-text.js';
 import { safeNumericRangeExpression } from '../mapping/numeric-range.js';
+
+const parseTimestampInProcessTimeZone = pg.types.getTypeParser(
+  pg.types.builtins.TIMESTAMP,
+  'text',
+) as (value: string) => unknown;
+
+/**
+ * PostgreSQL `timestamp without time zone` stores a clock, not an instant.
+ * The pinned `pg` parser reads that clock in the Node process time zone, so
+ * `Date#toISOString` (the published `updatedAt`) shifts with the host TZ.
+ * Re-read the clock as UTC so the wire value matches the cutoff (#40408).
+ */
+export function parseZoneLessTimestampAsUtc(value: string): unknown {
+  const parsed = parseTimestampInProcessTimeZone(value);
+  if (!(parsed instanceof Date) || Number.isNaN(parsed.getTime())) {
+    return parsed;
+  }
+  return new Date(
+    Date.UTC(
+      parsed.getFullYear(),
+      parsed.getMonth(),
+      parsed.getDate(),
+      parsed.getHours(),
+      parsed.getMinutes(),
+      parsed.getSeconds(),
+      parsed.getMilliseconds(),
+    ),
+  );
+}
+
+pg.types.setTypeParser(pg.types.builtins.TIMESTAMP, parseZoneLessTimestampAsUtc);
 
 /**
  * Matches a bare SQL identifier (`price`, `updatedAt`) or a single double-quoted
@@ -113,12 +146,8 @@ export const DEFAULT_COUNT_LIMIT = 1000;
  */
 export const RELATION_ROWS_PER_PARENT_LIMIT = 100;
 
-function quoteIdentifier(identifier: string): string {
+export function quoteIdentifier(identifier: string): string {
   return `"${identifier.replaceAll('"', '""')}"`;
-}
-
-function qualifiedTable(schema: string | undefined, table: string): string {
-  return `${quoteIdentifier(schema ?? 'public')}.${quoteIdentifier(table)}`;
 }
 
 function isUncoercibleValueError(error: unknown): boolean {
@@ -148,6 +177,18 @@ function escapeLikePattern(value: unknown): string {
  */
 export function escapeRawFragmentPlaceholders(sql: string): string {
   return sql.replaceAll('?', '\\?');
+}
+
+/**
+ * `"schema"."table"` for a Knex raw fragment, each name kept as exactly one
+ * identifier. Knex parses a plain string given to its table builder or to a `??`
+ * binding: ` as ` becomes an alias and a dot a qualifier, so the table
+ * `retail as products` was silently read from `retail` (#40410).
+ */
+export function qualifiedTable(schema: string | undefined, table: string): string {
+  return escapeRawFragmentPlaceholders(
+    `${quoteIdentifier(schema ?? 'public')}.${quoteIdentifier(table)}`,
+  );
 }
 
 /**
@@ -246,21 +287,25 @@ export class PostgresAdapter implements DatabaseAdapter {
         const sourceValues = condition.value as string[];
         // Case-insensitive like the `=` branch below (#25604) and like the
         // read-side `resolveInventoryStatus`, which also does
-        // trim + `toLowerCase()` on both the column value and the configured
-        // source values. Without this, a catalogue storing 'Active' is read
-        // back as ACTIVE but never matches `WHERE status IN ('ACTIVE', ...)`,
-        // so filter.status=ACTIVE returns zero rows for it (residual of
-        // #25604 — the IN branch was left exact). `::text` keeps this a
-        // no-op for enum/integer status columns. `btrim` with
-        // `STATUS_VALUE_BTRIM_CHARS_SQL` matches the read-side
+        // trim + `normalizeStatusValue` on both the column value and the
+        // configured source values. Without this, a catalogue storing 'Active'
+        // is read back as ACTIVE but never matches
+        // `WHERE status IN ('ACTIVE', ...)`, so filter.status=ACTIVE returns
+        // zero rows for it (residual of #25604 — the IN branch was left
+        // exact). `::text` keeps this a no-op for enum/integer status columns.
+        // `btrim` with `STATUS_VALUE_BTRIM_CHARS_SQL` matches the read-side
         // `trimStatusValue`: one-arg `btrim` only strips space, so a stored
         // 'active\r', NBSP-padded, or tab-only cell read as ACTIVE (or blank)
         // everywhere else but was silently excluded here (#28392 leftover
-        // #35432). `NOT IN` is the fallback-status form of the same
-        // comparison: exclude every source value mapped to a different
-        // Kasbly token so unmapped spellings (and unmapped NULL) still
-        // match the policy list/detail already published (#38179).
-        const normalizedValues = sourceValues.map((value) => trimStatusValue(value).toLowerCase());
+        // #35432). `statusValueCaseFoldSql` is the SQL counterpart of
+        // `foldStatusCase`: JS `toLowerCase()` of dotted capital I emits a
+        // combining dot that PostgreSQL `lower()` does not, so an exact
+        // `İLANDA` alias used to miss ACTIVE and leak into DRAFT (#40409).
+        // `NOT IN` is the fallback-status form of the same comparison:
+        // exclude every source value mapped to a different Kasbly token so
+        // unmapped spellings (and unmapped NULL) still match the policy
+        // list/detail already published (#38179).
+        const normalizedValues = sourceValues.map((value) => normalizeStatusValue(value));
         // `''` is the blank status token. `IN ('')` matches an empty string but
         // never SQL NULL (`btrim(NULL)` is NULL), so a blank mapped to ACTIVE
         // would stay invisible to customer search and Test connection.
@@ -270,7 +315,7 @@ export class PostgresAdapter implements DatabaseAdapter {
         const matchesBlank = normalizedValues.some((value) => value === '');
         const placeholders = normalizedValues.map(() => '?').join(', ');
         const column = escapeRawFragmentPlaceholders(condition.column);
-        const comparison = `lower(btrim(${column}::text, ${STATUS_VALUE_BTRIM_CHARS_SQL})) ${condition.operator} (${placeholders})`;
+        const comparison = `${statusValueCaseFoldSql(`btrim(${column}::text, ${STATUS_VALUE_BTRIM_CHARS_SQL})`)} ${condition.operator} (${placeholders})`;
         const includeNull = condition.operator === 'IN' ? matchesBlank : !matchesBlank;
         queryBuilder = queryBuilder.whereRaw(
           includeNull ? `(${comparison} OR ${column} IS NULL)` : comparison,
@@ -292,18 +337,16 @@ export class PostgresAdapter implements DatabaseAdapter {
         );
         continue;
       }
-      // ISO `updatedSince` against a PostgreSQL DATE column used to coerce the
-      // bound timestamp to a date and drop the time, so a noon cutoff still
-      // matched that day's midnight listing (#38180). Promote DATE to midnight
-      // UTC — the same instant field-mapper publishes — and leave timestamp /
-      // timestamptz on the untyped bind so their inference is unchanged.
-      // Integer-epoch `updatedSince` stays on the numeric `>=` path below.
+      // ISO `updatedSince` against DATE used to drop the cutoff's time (#38180).
+      // Promote DATE and zone-less timestamp to UTC so the comparison uses the
+      // same instant field-mapper publishes (#40408). timestamptz keeps the
+      // untyped bind. Integer-epoch stays on the numeric `>=` path below.
       if (condition.operator === '>=' && typeof condition.value === 'string') {
         const column = escapeRawFragmentPlaceholders(condition.column);
         // A text column of ISO timestamps compares by instant (#39099); a value
         // that is not supported ISO text keeps the native comparison.
         queryBuilder = queryBuilder.whereRaw(
-          `(CASE WHEN pg_typeof(${column}) = 'date'::regtype THEN (${column}::timestamp AT TIME ZONE 'UTC') >= ?::timestamptz ` +
+          `(CASE WHEN pg_typeof(${column}) IN ('date'::regtype, 'timestamp without time zone'::regtype) THEN (${column}::timestamp AT TIME ZONE 'UTC') >= ?::timestamptz ` +
             `WHEN ${isTextColumnExpression(column)} THEN COALESCE(${isoTextInstantExpression(column)} >= ?::timestamptz, ${column} >= ?) ` +
             `ELSE ${column} >= ? END)`,
           [condition.value, condition.value, condition.value, condition.value],
@@ -370,7 +413,7 @@ export class PostgresAdapter implements DatabaseAdapter {
     const offset = pagination.rawOffset ?? (pagination.page - 1) * pagination.pageSize;
 
     // Build data query with specific columns
-    let dataQuery: Knex.QueryBuilder = db.withSchema(schema ?? 'public').from(table);
+    let dataQuery: Knex.QueryBuilder = db.from(db.raw(qualifiedTable(schema, table)));
     if (selectColumns?.length) {
       dataQuery = dataQuery.select(
         selectColumns.map((col) => db.raw(escapeRawFragmentPlaceholders(col))),
@@ -400,8 +443,7 @@ export class PostgresAdapter implements DatabaseAdapter {
     // row on the merchant's table (#17420).
     const countLimit = resolveCountLimit(pagination);
     let countRows: Knex.QueryBuilder = db
-      .withSchema(schema ?? 'public')
-      .from(table)
+      .from(db.raw(qualifiedTable(schema, table)))
       .select(db.raw('1'));
     countRows = this.applyBaseFilterAndConditions(countRows, db, conditions, baseFilter);
     const countQuery = db.count('* as count').from(countRows.limit(countLimit).as('bounded_count'));
@@ -422,7 +464,7 @@ export class PostgresAdapter implements DatabaseAdapter {
     schema?: string,
   ): Promise<Record<string, unknown> | null> {
     const db = this.getDb();
-    let queryBuilder: Knex.QueryBuilder = db.withSchema(schema ?? 'public').from(table);
+    let queryBuilder: Knex.QueryBuilder = db.from(db.raw(qualifiedTable(schema, table)));
 
     if (selectColumns?.length) {
       queryBuilder = queryBuilder.select(

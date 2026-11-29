@@ -7,6 +7,7 @@ import {
   resolveCountLimit,
   DEFAULT_COUNT_LIMIT,
   RELATION_ROWS_PER_PARENT_LIMIT,
+  parseZoneLessTimestampAsUtc,
 } from '../postgres.adapter.js';
 import type { QueryCondition, SortOptions } from '../adapter.interface.js';
 import { buildQuery } from '../../mapping/query-builder.js';
@@ -16,12 +17,24 @@ import {
   getMappedImageValues,
   mapRowToInventoryItem,
   STATUS_VALUE_BTRIM_CHARS_SQL,
+  STATUS_VALUE_COMBINING_DOT_REPLACEMENT_SQL,
+  STATUS_VALUE_COMBINING_DOT_SQL,
+  STATUS_VALUE_DOTTED_CAPITAL_I_SQL,
+  statusValueCaseFoldSql,
 } from '../../mapping/field-mapper.js';
 
 // Pinned literal (#36278): `\v` is not a PostgreSQL escape and a bare
 // `chr(65279)` / `chr(160)` raises SQLSTATE 54000 on a non-UTF8 database.
 const STATUS_BTRIM_CHARS_SQL =
   "E' \\t\\n\\r\\f\\x0B' || chr(CASE WHEN getdatabaseencoding() = 'UTF8' THEN 160 ELSE 32 END) || chr(CASE WHEN getdatabaseencoding() = 'UTF8' THEN 65279 ELSE 32 END)";
+
+function foldedStatusPredicate(
+  column: string,
+  operator: 'IN' | 'NOT IN',
+  placeholders: string,
+): string {
+  return `${statusValueCaseFoldSql(`btrim(${column}::text, ${STATUS_BTRIM_CHARS_SQL})`)} ${operator} (${placeholders})`;
+}
 
 const { knexMock, rawMock } = vi.hoisted(() => {
   const rawMock = vi.fn().mockResolvedValue(undefined);
@@ -1008,6 +1021,7 @@ async function runListQuery(options: {
   pageSize?: number;
   baseFilter?: string;
   schema?: string;
+  table?: string;
   sort?: SortOptions;
   skipCount?: boolean;
   selectColumns?: string[];
@@ -1023,7 +1037,7 @@ async function runListQuery(options: {
   captured.length = 0; // drop the pool warm-up `SELECT 1`s
 
   const result = await adapter.query(
-    'Car',
+    options.table ?? 'Car',
     options.conditions ?? [],
     {
       page: options.page ?? 1,
@@ -1053,6 +1067,7 @@ async function runQueryById(options: {
   id?: string;
   baseFilter?: string;
   schema?: string;
+  table?: string;
 }) {
   const { db, captured } = createRecordingKnex({
     dataRows: options.dataRows ?? [],
@@ -1065,7 +1080,7 @@ async function runQueryById(options: {
   captured.length = 0; // drop the pool warm-up `SELECT 1`s
 
   await adapter.queryById(
-    'Car',
+    options.table ?? 'Car',
     'id',
     options.id ?? '123',
     options.baseFilter ?? 'published = true',
@@ -1270,9 +1285,20 @@ describe('PostgresAdapter list count (#17420)', () => {
   });
 
   const dateAwareUpdatedSince = (column: string) =>
-    `(CASE WHEN pg_typeof(${column}) = 'date'::regtype THEN (${column}::timestamp AT TIME ZONE 'UTC') >= ?::timestamptz ` +
+    `(CASE WHEN pg_typeof(${column}) IN ('date'::regtype, 'timestamp without time zone'::regtype) THEN (${column}::timestamp AT TIME ZONE 'UTC') >= ?::timestamptz ` +
     `WHEN ${isTextColumnExpression(column)} THEN COALESCE(${isoTextInstantExpression(column)} >= ?::timestamptz, ${column} >= ?) ` +
     `ELSE ${column} >= ? END)`;
+
+  function withProcessTimeZone<T>(timeZone: string, fn: () => T): T {
+    const previous = process.env.TZ;
+    process.env.TZ = timeZone;
+    try {
+      return fn();
+    } finally {
+      if (previous === undefined) delete process.env.TZ;
+      else process.env.TZ = previous;
+    }
+  }
 
   it("promotes DATE updatedAt to midnight UTC so a noon cutoff excludes that day's listing (#38180)", async () => {
     const { conditions } = buildQuery(
@@ -1293,6 +1319,57 @@ describe('PostgresAdapter list count (#17420)', () => {
     expect(dataQuery.bindings.slice(0, 4)).toEqual(Array(4).fill('2026-10-03T12:00:00.000Z'));
     expect(countQuery.bindings.slice(0, 4)).toEqual(dataQuery.bindings.slice(0, 4));
   });
+
+  it('promotes zone-less timestamps to UTC so cutoff matches published updatedAt (#40408)', async () => {
+    const { conditions } = buildQuery(
+      { updatedSince: '2026-11-28T12:00:00Z' },
+      {
+        table: 'Car',
+        idColumn: 'id',
+        updatedAtColumn: 'updatedAt',
+        fields: { title: 'title', price: 'price' },
+      },
+    );
+
+    const { countQuery, dataQuery } = await runListQuery({ count: 1, conditions });
+
+    const comparison = dateAwareUpdatedSince('updatedAt');
+    expect(dataQuery.sql).toContain(comparison);
+    expect(countQuery.sql).toContain(comparison);
+    expect(dataQuery.sql).toContain("'timestamp without time zone'::regtype");
+    expect(dataQuery.bindings.slice(0, 4)).toEqual(Array(4).fill('2026-11-28T12:00:00.000Z'));
+    expect(countQuery.bindings.slice(0, 4)).toEqual(dataQuery.bindings.slice(0, 4));
+  });
+
+  it.each(['Asia/Riyadh', 'America/New_York', 'UTC'] as const)(
+    'parses a zone-less timestamp as UTC under TZ=%s (#40408)',
+    (timeZone) => {
+      withProcessTimeZone(timeZone, () => {
+        expect(parseZoneLessTimestampAsUtc('2026-11-28 14:00:00')).toEqual(
+          new Date('2026-11-28T14:00:00.000Z'),
+        );
+        expect(parseZoneLessTimestampAsUtc('2026-11-28 12:00:00')).toEqual(
+          new Date('2026-11-28T12:00:00.000Z'),
+        );
+        const item = mapRowToInventoryItem(
+          {
+            id: '1',
+            title: 'On checkpoint',
+            price: 10,
+            updatedAt: parseZoneLessTimestampAsUtc('2026-11-28 12:00:00'),
+          },
+          {
+            table: 'Car',
+            idColumn: 'id',
+            updatedAtColumn: 'updatedAt',
+            fields: { title: 'title', price: 'price' },
+          },
+          new Map(),
+        );
+        expect(item.updatedAt).toBe('2026-11-28T12:00:00.000Z');
+      });
+    },
+  );
 
   it("keeps an exact-midnight updatedSince bound so that day's DATE listing is included (#38180)", async () => {
     const { conditions } = buildQuery(
@@ -1375,12 +1452,8 @@ describe('PostgresAdapter list count (#17420)', () => {
 
     const { countQuery, dataQuery } = await runListQuery({ count: 3, conditions });
 
-    expect(countQuery.sql).toContain(
-      `lower(btrim(availability::text, ${STATUS_BTRIM_CHARS_SQL})) IN (?, ?)`,
-    );
-    expect(dataQuery.sql).toContain(
-      `lower(btrim(availability::text, ${STATUS_BTRIM_CHARS_SQL})) IN (?, ?)`,
-    );
+    expect(countQuery.sql).toContain(foldedStatusPredicate('availability', 'IN', '?, ?'));
+    expect(dataQuery.sql).toContain(foldedStatusPredicate('availability', 'IN', '?, ?'));
     expect(countQuery.bindings.slice(0, 2)).toEqual(['sold', 'closed']);
     expect(dataQuery.bindings.slice(0, 2)).toEqual(['sold', 'closed']);
   });
@@ -1400,15 +1473,65 @@ describe('PostgresAdapter list count (#17420)', () => {
       dataRows: [{ id: '1', price: 10, status: 'Active' }],
     });
 
-    expect(dataQuery.sql).toContain(
-      `lower(btrim(status::text, ${STATUS_BTRIM_CHARS_SQL})) IN (?, ?)`,
-    );
-    expect(countQuery.sql).toContain(
-      `lower(btrim(status::text, ${STATUS_BTRIM_CHARS_SQL})) IN (?, ?)`,
-    );
+    expect(dataQuery.sql).toContain(foldedStatusPredicate('status', 'IN', '?, ?'));
+    expect(countQuery.sql).toContain(foldedStatusPredicate('status', 'IN', '?, ?'));
     expect(dataQuery.bindings.slice(0, 2)).toEqual(['active', 'active']);
     expect(countQuery.bindings.slice(0, 2)).toEqual(['active', 'active']);
     expect(result.rows).toEqual([{ id: '1', price: 10, status: 'Active' }]);
+  });
+
+  it('matches an exact non-ASCII Active alias under ACTIVE and keeps it out of DRAFT (#40409)', async () => {
+    // JS `toLowerCase()` of U+0130 emits i + combining dot; PostgreSQL
+    // `lower()` emits i alone. Bindings used to be the JS form against a
+    // `lower(column)` predicate, so `İLANDA` missed ACTIVE and leaked into
+    // the DRAFT `NOT IN`. ASCII `Active` is the existing case control.
+    const dottedI = 'İLANDA';
+    expect(dottedI.toLowerCase()).toBe('i\u0307landa');
+    expect(dottedI.toLowerCase()).not.toBe('ilanda');
+
+    const config = {
+      table: 'cars',
+      idColumn: 'id',
+      fields: { title: 'title', price: 'price', status: 'availability' },
+      filterableColumns: {
+        status: { column: 'availability', type: 'string' },
+      },
+      statusValues: { ACTIVE: [dottedI, 'ACTIVE'] },
+      unknownStatusPolicy: 'DRAFT',
+    } satisfies InventoryResourceConfig;
+
+    const active = buildQuery({ 'filter.status': 'ACTIVE' }, config).conditions;
+    const {
+      countQuery,
+      dataQuery,
+      result: activeResult,
+    } = await runListQuery({
+      count: 2,
+      conditions: active,
+      dataRows: [
+        { id: 'dotted', price: 10, availability: dottedI },
+        { id: 'ascii', price: 10, availability: 'Active' },
+      ],
+    });
+
+    const activePredicate = foldedStatusPredicate('availability', 'IN', '?, ?');
+    expect(dataQuery.sql).toContain(activePredicate);
+    expect(countQuery.sql).toContain(activePredicate);
+    expect(dataQuery.sql).not.toContain(`OR availability IS NULL`);
+    expect(dataQuery.bindings.slice(0, 2)).toEqual(['ilanda', 'active']);
+    expect(countQuery.bindings.slice(0, 2)).toEqual(['ilanda', 'active']);
+    expect(activeResult.rows.map((row) => row['id'])).toEqual(['dotted', 'ascii']);
+
+    const draft = buildQuery({ 'filter.status': 'DRAFT' }, config).conditions;
+    const { dataQuery: draftQuery, result: draftResult } = await runListQuery({
+      count: 0,
+      conditions: draft,
+      dataRows: [],
+    });
+    const draftPredicate = `(${foldedStatusPredicate('availability', 'NOT IN', '?, ?')} OR availability IS NULL)`;
+    expect(draftQuery.sql).toContain(draftPredicate);
+    expect(draftQuery.bindings.slice(0, 2)).toEqual(['ilanda', 'active']);
+    expect(draftResult.rows).toEqual([]);
   });
 
   it('matches filter.status=ACTIVE against a stored value with stray whitespace via btrim (#28392)', async () => {
@@ -1429,7 +1552,7 @@ describe('PostgresAdapter list count (#17420)', () => {
       ],
     });
 
-    const statusInPredicate = `lower(btrim(status::text, ${STATUS_BTRIM_CHARS_SQL})) IN (?, ?)`;
+    const statusInPredicate = foldedStatusPredicate('status', 'IN', '?, ?');
     expect(dataQuery.sql).toContain(statusInPredicate);
     expect(countQuery.sql).toContain(statusInPredicate);
     expect(dataQuery.bindings.slice(0, 2)).toEqual(['active', 'active']);
@@ -1450,6 +1573,18 @@ describe('PostgresAdapter list count (#17420)', () => {
     expect(STATUS_VALUE_BTRIM_CHARS_SQL).toContain(
       "chr(CASE WHEN getdatabaseencoding() = 'UTF8' THEN 65279 ELSE 32 END)",
     );
+    // Same trap for the dotted-I fold: CASE stays inside chr(), not around it.
+    expect(STATUS_VALUE_DOTTED_CAPITAL_I_SQL).toBe(
+      "chr(CASE WHEN getdatabaseencoding() = 'UTF8' THEN 304 ELSE 73 END)",
+    );
+    expect(STATUS_VALUE_COMBINING_DOT_SQL).toBe(
+      "chr(CASE WHEN getdatabaseencoding() = 'UTF8' THEN 775 ELSE 73 END)",
+    );
+    expect(STATUS_VALUE_COMBINING_DOT_REPLACEMENT_SQL).toBe(
+      "CASE WHEN getdatabaseencoding() = 'UTF8' THEN '' ELSE 'I' END",
+    );
+    expect(STATUS_VALUE_DOTTED_CAPITAL_I_SQL).not.toMatch(/chr\(\d/);
+    expect(STATUS_VALUE_COMBINING_DOT_SQL).not.toMatch(/chr\(\d/);
   });
 
   it('trims the same whitespace as the JS price read path before the guarded numeric cast (#39568)', () => {
@@ -1476,7 +1611,7 @@ describe('PostgresAdapter list count (#17420)', () => {
       ],
     });
 
-    const blankPredicate = `(lower(btrim(status::text, ${STATUS_BTRIM_CHARS_SQL})) IN (?, ?) OR status IS NULL)`;
+    const blankPredicate = `(${foldedStatusPredicate('status', 'IN', '?, ?')} OR status IS NULL)`;
     expect(dataQuery.sql).toContain(blankPredicate);
     expect(countQuery.sql).toContain(blankPredicate);
     expect(dataQuery.bindings.slice(0, 2)).toEqual(['', 'for_sale']);
@@ -1510,7 +1645,7 @@ describe('PostgresAdapter list count (#17420)', () => {
       ],
     });
 
-    const fallbackPredicate = `(lower(btrim(availability::text, ${STATUS_BTRIM_CHARS_SQL})) NOT IN (?) OR availability IS NULL)`;
+    const fallbackPredicate = `(${foldedStatusPredicate('availability', 'NOT IN', '?')} OR availability IS NULL)`;
     expect(dataQuery.sql).toContain(fallbackPredicate);
     expect(countQuery.sql).toContain(fallbackPredicate);
     expect(dataQuery.bindings[0]).toBe('available');
@@ -1523,9 +1658,7 @@ describe('PostgresAdapter list count (#17420)', () => {
       conditions: active,
       dataRows: [{ id: '1', price: 10, availability: 'available' }],
     });
-    expect(activeQuery.sql).toContain(
-      `lower(btrim(availability::text, ${STATUS_BTRIM_CHARS_SQL})) IN (?)`,
-    );
+    expect(activeQuery.sql).toContain(foldedStatusPredicate('availability', 'IN', '?'));
     expect(activeResult.rows.map((row) => row['id'])).toEqual(['1']);
   });
 
@@ -1540,7 +1673,7 @@ describe('PostgresAdapter list count (#17420)', () => {
       dataRows: [{ id: '2', price: 10, availability: 'held' }],
     });
 
-    const excludedBlank = `lower(btrim(availability::text, ${STATUS_BTRIM_CHARS_SQL})) NOT IN (?, ?)`;
+    const excludedBlank = foldedStatusPredicate('availability', 'NOT IN', '?, ?');
     expect(dataQuery.sql).toContain(excludedBlank);
     expect(dataQuery.sql).not.toContain(`${excludedBlank} OR availability IS NULL`);
     expect(countQuery.sql).toContain(excludedBlank);
@@ -1752,7 +1885,7 @@ describe('PostgresAdapter `?` in a mapped column name (#36834)', () => {
 
     expect(dataQuery.sql).toContain('select id, "In Stock\\?" from');
     expect(dataQuery.sql).toContain('"In Stock\\?"::text ILIKE ?');
-    expect(dataQuery.sql).toContain('lower(btrim("Main\\?"::text,');
+    expect(dataQuery.sql).toContain(foldedStatusPredicate('"Main\\?"', 'IN', '?'));
     expect(dataQuery.sql).toContain('"Has Power\\?" >= ?');
     expect(dataQuery.sql).toContain('"Title\\?" ILIKE ?');
     expect(dataQuery.sql).not.toContain('pg_typeof("Has Power\\?")');
@@ -1886,5 +2019,94 @@ describe('PostgresAdapter `?` in a mapped column name (#36834)', () => {
     expect(dataQuery.sql).toContain('"Name\\?"::text AS value');
     expect(dataQuery.sql).toContain("metadata \\? 'published'");
     expect(dataQuery.sql).not.toContain('\\\\?');
+  });
+});
+
+// #40410: Knex's table builder reads ` as ` as an alias and a dot as a
+// qualifier, so the configured table `retail as products` was served from
+// `retail`. Every adapter path must name exactly the configured schema and table.
+describe.each([
+  ['public', 'retail as products'],
+  ['public', 'Retail AS Products'],
+  ['public', 'retail.products'],
+  ['public', ' retail '],
+  ['public', 'price?list'],
+  ['public', 'a"b'],
+  ['shop.eu', 'cars'],
+  ['shop as archive', 'cars'],
+  ['why?', 'cars as c'],
+])('PostgresAdapter reads schema %j, table %j as exact identifiers', (schema, table) => {
+  const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`;
+  const reference = `${quoted(schema)}.${quoted(table)}`;
+
+  beforeEach(() => {
+    knexMock.mockClear();
+    rawMock.mockClear();
+  });
+
+  /** What the pg client sends: the escaped SQL after knex's positional rewrite. */
+  function wireSql(sql: string): string {
+    const client = realKnex({ client: 'pg' }).client as unknown as {
+      positionBindings: (s: string) => string;
+    };
+    return client.positionBindings(sql);
+  }
+
+  it('in the list, count, and detail queries', async () => {
+    const { countQuery, dataQuery } = await runListQuery({ count: 1, schema, table });
+    const detail = await runQueryById({ schema, table });
+
+    for (const query of [dataQuery, countQuery, detail]) {
+      expect(wireSql(query.sql)).toContain(`from ${reference} where`);
+      expect(wireSql(query.sql).match(/\$\d+/g)).toHaveLength(query.bindings.length);
+    }
+  });
+
+  it('on both sides of a flattened relation search', async () => {
+    const { conditions } = buildQuery(
+      { search: 'sunroof' },
+      {
+        schema,
+        table,
+        idColumn: 'id',
+        fields: {},
+        relations: {
+          features: {
+            table: `${table} features`,
+            foreignKey: 'listing_id',
+            referenceKey: 'id',
+            fields: { name: 'name' },
+            flatten: 'name',
+          },
+        },
+      },
+    );
+    const { dataQuery } = await runListQuery({ count: 1, schema, table, conditions });
+    const sql = wireSql(dataQuery.sql);
+
+    expect(sql).toContain(`from ${reference} where`);
+    expect(sql).toContain(`FROM ${quoted(schema)}.${quoted(`${table} features`)} AS`);
+    expect(sql).toContain(`= ${reference}.id`);
+  });
+
+  it('in the relation, search probe, and status diagnostic queries', async () => {
+    const adapter = new PostgresAdapter(createDatabaseConfig());
+    await adapter.connect();
+    rawMock.mockClear();
+    rawMock.mockResolvedValue({ rows: [] });
+    const relation = { schema, table, foreignKey: 'listing_id', fields: { url: 'url' } };
+
+    await adapter.queryRelation({ ...relation, parentIds: [] });
+    await adapter.queryRelation({ ...relation, parentIds: [1] });
+    await adapter.probeSearchableColumns({ schema, table, columns: ['title'], probeTerm: 'x' });
+    await adapter.distinctValues({ schema, table, column: 'status', limit: 5, scanLimit: 50 });
+
+    const calls = rawMock.mock.calls as Array<[string, unknown[]?]>;
+    expect(calls).toHaveLength(4);
+    for (const [sql, bindings] of calls) {
+      const wire = wireSql(sql);
+      expect(wire).toContain(`FROM ${reference}`);
+      expect(wire.match(/\$\d+/g) ?? []).toHaveLength(bindings?.length ?? 0);
+    }
   });
 });

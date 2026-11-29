@@ -276,6 +276,38 @@ export const STATUS_VALUE_TRIM_CHARS = ' \t\n\r\f\v\u00A0\uFEFF';
 export const STATUS_VALUE_BTRIM_CHARS_SQL =
   "E' \\t\\n\\r\\f\\x0B' || chr(CASE WHEN getdatabaseencoding() = 'UTF8' THEN 160 ELSE 32 END) || chr(CASE WHEN getdatabaseencoding() = 'UTF8' THEN 65279 ELSE 32 END)";
 
+/**
+ * U+0130 LATIN CAPITAL LETTER I WITH DOT ABOVE. `chr(CASE …)` keeps the
+ * integer inside `chr` so a non-UTF8 database does not raise SQLSTATE 54000
+ * (#36278); the fallback is `I`, already the replacement.
+ */
+export const STATUS_VALUE_DOTTED_CAPITAL_I_SQL =
+  "chr(CASE WHEN getdatabaseencoding() = 'UTF8' THEN 304 ELSE 73 END)";
+
+/**
+ * U+0307 COMBINING DOT ABOVE. Outside UTF8 the search/replacement pair is
+ * `I`/`I`, a no-op. A `CASE` around `chr(775)` is folded at plan time and
+ * still fails on a non-UTF8 database, so the integer stays inside `chr`.
+ */
+export const STATUS_VALUE_COMBINING_DOT_SQL =
+  "chr(CASE WHEN getdatabaseencoding() = 'UTF8' THEN 775 ELSE 73 END)";
+
+/** Drop U+0307 on UTF8; keep `I` outside UTF8 so the replace is a no-op. */
+export const STATUS_VALUE_COMBINING_DOT_REPLACEMENT_SQL =
+  "CASE WHEN getdatabaseencoding() = 'UTF8' THEN '' ELSE 'I' END";
+
+/**
+ * SQL case-fold of a trimmed status expression. Matches {@link foldStatusCase}:
+ * map U+0130 to `I` before `lower`, then strip a leftover U+0307. JavaScript
+ * `toLowerCase()` emits `i` plus combining dot for dotted capital I;
+ * PostgreSQL `lower()` on libc collations emits `i` alone, so an exact
+ * `İLANDA` alias used to miss `filter.status=ACTIVE` and fall through to
+ * the DRAFT `NOT IN` (#40409).
+ */
+export function statusValueCaseFoldSql(trimmedExpression: string): string {
+  return `replace(lower(replace(${trimmedExpression}, ${STATUS_VALUE_DOTTED_CAPITAL_I_SQL}, 'I')), ${STATUS_VALUE_COMBINING_DOT_SQL}, ${STATUS_VALUE_COMBINING_DOT_REPLACEMENT_SQL})`;
+}
+
 /** Strip {@link STATUS_VALUE_TRIM_CHARS} from both ends — JS counterpart of the SQL `btrim`. */
 export function trimStatusValue(value: string): string {
   let start = 0;
@@ -300,9 +332,17 @@ export function toStatusValueToken(value: unknown): string {
  */
 export const UNMAPPED_STATUS_FALLBACK: InventoryStatus = 'ACTIVE';
 
+/**
+ * Case-fold a status token so JavaScript and PostgreSQL `lower()` agree.
+ * Unicode maps U+0130 to `i` + U+0307; glibc `lower()` maps it to `i`.
+ */
+export function foldStatusCase(value: string): string {
+  return value.replaceAll('\u0130', 'I').toLowerCase().replaceAll('\u0307', '');
+}
+
 /** The comparison key `resolveInventoryStatus` and the status filter use for one source value. */
 export function normalizeStatusValue(value: unknown): string {
-  return trimStatusValue(toStatusValueToken(value)).toLowerCase();
+  return foldStatusCase(trimStatusValue(toStatusValueToken(value)));
 }
 
 export interface StatusValueConflict {
@@ -367,8 +407,7 @@ export function resolveInventoryStatus(
   const mappings = statusValues ?? DEFAULT_STATUS_VALUES;
   return INVENTORY_STATUSES.find((status) =>
     (mappings[status] ?? []).some(
-      (sourceValue) =>
-        trimStatusValue(toStatusValueToken(sourceValue)).toLowerCase() === normalizedValue,
+      (sourceValue) => normalizeStatusValue(sourceValue) === normalizedValue,
     ),
   );
 }
