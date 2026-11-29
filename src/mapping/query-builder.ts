@@ -49,7 +49,8 @@ function flattenedRelationSearchOrderBy(
  * Flattened relations whose search subquery the database rejected (SQLSTATE
  * `42883`, e.g. a `varchar` child join column against an `integer` parent
  * key, #36279). The health probe records them here so the same resource's
- * live search leaves them out instead of failing every read.
+ * live search leaves them out instead of failing every read, and removes a
+ * name once that relation's subquery compiles again (#40220).
  */
 const unsearchableRelations = new WeakMap<InventoryResourceConfig, Set<string>>();
 
@@ -60,24 +61,33 @@ export function excludeRelationFromSearch(config: InventoryResourceConfig, name:
   unsearchableRelations.set(config, names);
 }
 
+/** Puts an excluded relation back into this resource's free-text search. */
+export function restoreRelationToSearch(config: InventoryResourceConfig, name: string): void {
+  unsearchableRelations.get(config)?.delete(name);
+}
+
 /** Relation names the probe removed from search because their join cannot compile. */
 export function getUnsearchableRelationNames(config: InventoryResourceConfig): string[] {
   return [...(unsearchableRelations.get(config) ?? [])];
 }
 
 /**
- * The search subquery of every flattened relation still included in search,
- * keyed by relation name. Each is a standalone scalar expression, so the
- * health probe can test one in isolation.
+ * The search subquery of every flattened relation that has not opted out with
+ * `searchable: false`, keyed by relation name. By default only the relations
+ * live search uses are returned; `excluded: true` returns those the probe left
+ * out instead, so it can test them again. Each is a standalone scalar
+ * expression, so the health probe can test one in isolation.
  */
 export function getRelationSearchExpressions(
   config: InventoryResourceConfig,
+  { excluded = false }: { excluded?: boolean } = {},
 ): { name: string; expression: string }[] {
   const expressions: { name: string; expression: string }[] = [];
-  const excluded = unsearchableRelations.get(config);
+  const excludedNames = unsearchableRelations.get(config);
 
   for (const [name, relation] of Object.entries(config.relations ?? {})) {
-    if (!relation.flatten || relation.searchable === false || excluded?.has(name)) continue;
+    if (!relation.flatten || relation.searchable === false) continue;
+    if ((excludedNames?.has(name) ?? false) !== excluded) continue;
 
     const flattenedColumn = relation.fields[relation.flatten];
     if (

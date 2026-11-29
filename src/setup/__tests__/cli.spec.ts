@@ -1,11 +1,17 @@
-import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ConnectorConfig } from '../../config/config.types.js';
 import type { DatabaseAdapter } from '../../db/adapter.interface.js';
 import { getCliCommand, validateConnectorConfig } from '../cli.js';
 
 const packageJsonPath = fileURLToPath(new URL('../../../package.json', import.meta.url));
+const cliPath = fileURLToPath(new URL('../cli.ts', import.meta.url));
+const tsxLoaderUrl = pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href;
 
 const mocks = vi.hoisted(() => ({
   loadConfig: vi.fn(),
@@ -38,6 +44,45 @@ describe('connector setup CLI', () => {
     expect(packageJson.scripts['setup']).toBe('tsx src/setup/cli.ts setup');
     expect(packageJson.scripts['validate']).toBe('tsx src/setup/cli.ts validate');
   });
+});
+
+describe('connector executable entry point', () => {
+  let workDir: string;
+
+  beforeEach(async () => {
+    workDir = await mkdtemp(join(tmpdir(), 'connector-cli-'));
+  });
+
+  afterEach(async () => {
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  it.each(['direct file', 'npm bin symlink'])(
+    'fails validation of a missing config when invoked through the %s',
+    async (invocation) => {
+      let executable = cliPath;
+      if (invocation === 'npm bin symlink') {
+        executable = join(workDir, 'connector');
+        await symlink(cliPath, executable);
+      }
+      const configPath = join(workDir, 'missing.config.yml');
+
+      const result = spawnSync(
+        process.execPath,
+        ['--import', tsxLoaderUrl, executable, 'validate'],
+        {
+          cwd: workDir,
+          env: { ...process.env, CONFIG_PATH: configPath },
+          encoding: 'utf8',
+          timeout: 30_000,
+        },
+      );
+
+      expect(result.stderr).toContain(`Configuration file "${configPath}" does not exist.`);
+      expect(result.status).toBe(1);
+    },
+    35_000,
+  );
 });
 
 describe('validate reporting', () => {

@@ -25,6 +25,7 @@ import {
   getRelationSearchExpressions,
   getSearchableColumns,
   getUnsearchableRelationNames,
+  restoreRelationToSearch,
 } from '../mapping/query-builder.js';
 
 let cachedVersion: string | null = null;
@@ -313,6 +314,31 @@ export async function probeInventoryResource(
     return wrapped;
   };
 
+  const probeRelationSearch = (expression: string) =>
+    dbAdapter.probeSearchableColumns({
+      ...(resourceConfig.schema ? { schema: resourceConfig.schema } : {}),
+      table: resourceConfig.table,
+      columns: [expression],
+      probeTerm: SEARCHABLE_COLUMN_PROBE_TERM,
+      ...(resourceConfig.baseFilter ? { baseFilter: resourceConfig.baseFilter } : {}),
+    });
+
+  // Tests each relation an earlier probe excluded, on its own so it can never
+  // fail the resource, and puts it back into search only once it compiles
+  // (#40220). Until then, and after any error (a transient one proves nothing),
+  // live search keeps leaving it out.
+  const restoreRepairedSearchRelations = async () => {
+    const excluded = getRelationSearchExpressions(resourceConfig, { excluded: true });
+    for (const { name, expression } of excluded) {
+      try {
+        await probeRelationSearch(expression);
+        restoreRelationToSearch(resourceConfig, name);
+      } catch {
+        // Stays excluded; the next health refresh tries again.
+      }
+    }
+  };
+
   // Re-probes each flattened relation's search subquery alone after the
   // combined probe failed with `42883`, and removes the ones that fail the
   // same way. Returns false when no relation was at fault, so the original
@@ -322,13 +348,7 @@ export async function probeInventoryResource(
     let excluded = false;
     for (const { name, expression } of getRelationSearchExpressions(resourceConfig)) {
       try {
-        await dbAdapter.probeSearchableColumns({
-          ...(resourceConfig.schema ? { schema: resourceConfig.schema } : {}),
-          table: resourceConfig.table,
-          columns: [expression],
-          probeTerm: SEARCHABLE_COLUMN_PROBE_TERM,
-          ...(resourceConfig.baseFilter ? { baseFilter: resourceConfig.baseFilter } : {}),
-        });
+        await probeRelationSearch(expression);
       } catch (relationError) {
         if (errorCode(relationError) !== '42883') continue;
         excludeRelationFromSearch(resourceConfig, name);
@@ -340,6 +360,8 @@ export async function probeInventoryResource(
 
   try {
     ({ rows } = await runProbeQuery([], DEFAULT_PAGE_SIZE));
+    await restoreRepairedSearchRelations();
+    searchableColumns = getSearchableColumns(resourceConfig);
     // Selecting a searchable or filter column only proves it exists. Real
     // search emits uncast `ILIKE` (non-text columns still `42883`); string
     // filters emit `::text ILIKE`, and range filters use a guarded numeric

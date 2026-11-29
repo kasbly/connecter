@@ -368,6 +368,87 @@ describe('health route', () => {
     await app.close();
   });
 
+  it('keeps a rejected relation out of search until a later health refresh proves it repaired (#40220)', async () => {
+    const app = Fastify();
+    const dbAdapter = createHealthAdapter(true);
+    dbAdapter.queryRelation = vi.fn().mockResolvedValue(new Map());
+    const relation = { foreignKey: 'carId', referenceKey: 'id', fields: { name: 'name' } };
+    const resource = {
+      ...inventoryResource,
+      searchableColumns: ['title'],
+      relations: {
+        features: { ...relation, table: 'CarFeature', flatten: 'name' },
+        notes: { ...relation, table: 'CarNote', flatten: 'name', searchable: false },
+      },
+    };
+    const mismatch = Object.assign(
+      new Error('operator does not exist: character varying = integer'),
+      { code: '42883' },
+    );
+    const timeout = Object.assign(new Error('canceling statement due to statement timeout'), {
+      code: '57014',
+    });
+    const missingTable = Object.assign(new Error('relation "CarFeature" does not exist'), {
+      code: '42P01',
+    });
+    let featuresError: Error | undefined = mismatch;
+    const usesFeatures = (columns: string[]) =>
+      columns.some((column) => column.includes('"CarFeature"'));
+    const liveSearchColumns = () =>
+      buildQuery({ search: 'oak' }, resource).conditions.map(({ column }) => column);
+    // Whether a search request arriving during each probe statement would hit `features`.
+    let liveDuringProbe: boolean[] = [];
+    const probeSearchableColumns = vi.fn(
+      async ({ columns }: { columns: string[] }): Promise<void> => {
+        liveDuringProbe.push(usesFeatures(liveSearchColumns()));
+        if (featuresError && usesFeatures(columns)) throw featuresError;
+      },
+    );
+    dbAdapter.probeSearchableColumns = probeSearchableColumns;
+    registerHealthRoute(app, dbAdapter, createResourceHealthCheck(dbAdapter, resource));
+    const nowSpy = vi.spyOn(Date, 'now');
+    let now = 1_700_000_000_000;
+    const refresh = async () => {
+      now += 31_000;
+      nowSpy.mockReturnValue(now);
+      liveDuringProbe = [];
+      return app.inject({ method: 'GET', url: '/diagnostics' });
+    };
+
+    try {
+      expect((await refresh()).json()).toMatchObject({ unsearchableRelations: ['features'] });
+
+      // Still broken, a transient failure, and an unrelated error: none is
+      // proof of repair, and none may take the catalogue offline.
+      for (const error of [mismatch, timeout, missingTable]) {
+        featuresError = error;
+        const response = await refresh();
+        expect(response.statusCode).toBe(200);
+        expect(response.json()).toMatchObject({ unsearchableRelations: ['features'] });
+        expect(liveDuringProbe).not.toContain(true);
+        expect(liveSearchColumns()).toEqual(['title']);
+      }
+
+      featuresError = undefined;
+      const repaired = await refresh();
+      expect(repaired.statusCode).toBe(200);
+      expect(repaired.json()).not.toHaveProperty('unsearchableRelations');
+      expect(liveSearchColumns()).toEqual(['title', expect.stringContaining('"CarFeature"')]);
+
+      featuresError = mismatch;
+      expect((await refresh()).json()).toMatchObject({ unsearchableRelations: ['features'] });
+      expect(liveSearchColumns()).toEqual(['title']);
+
+      // `searchable: false` is never probed, let alone searched.
+      expect(
+        probeSearchableColumns.mock.calls.flatMap(([query]) => query.columns).join(),
+      ).not.toContain('"CarNote"');
+    } finally {
+      nowSpy.mockRestore();
+      await app.close();
+    }
+  });
+
   it('still fails the resource when 42883 comes from a plain searchable column, not a relation (#36279)', async () => {
     const dbAdapter = createHealthAdapter(true);
     dbAdapter.probeSearchableColumns = vi.fn().mockRejectedValue(

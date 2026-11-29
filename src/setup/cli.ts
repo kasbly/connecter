@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 
 import 'dotenv/config';
+import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { access } from 'node:fs/promises';
 import type { UnknownStatusPolicy } from '../config/config.types.js';
 
@@ -131,7 +132,22 @@ async function run(): Promise<void> {
   }
 }
 
-const invokedFile = process.argv[1];
-if (invokedFile && import.meta.url === pathToFileURL(resolve(invokedFile)).href) {
+/**
+ * npm links the `connector` bin as a symlink. Node loads the link's target while
+ * `process.argv[1]` keeps the link path, so compare real paths: comparing the two
+ * as written made `connector validate` exit 0 without running (#40219).
+ */
+function isEntryPoint(): boolean {
+  const invokedFile = process.argv[1];
+  if (!invokedFile) return false;
+  try {
+    return realpathSync(invokedFile) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    // `argv[1]` need not name a file when something else imports this module.
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
   await run();
 }
