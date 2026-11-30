@@ -152,6 +152,11 @@ export interface DatabaseAdapter {
     selectColumns?: string[],
     schema?: string,
   ): Promise<Record<string, unknown> | null>;
+  /**
+   * Related rows keyed by `String(parentId)` for each requested parent that
+   * matched any. Callers look a parent up by that exact string: only the
+   * adapter knows how the child key type compares (#40616).
+   */
   queryRelation(query: RelationQuery): Promise<Map<string, Record<string, unknown>[]>>;
   /**
    * Zero-row check that the database can resolve `ILIKE` against every

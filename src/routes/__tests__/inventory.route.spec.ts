@@ -7,7 +7,7 @@ import type { InventoryResourceConfig } from '../../config/config.types.js';
 import { normalizeStatusValue } from '../../mapping/field-mapper.js';
 import { registerInventoryRoutes } from '../inventory.route.js';
 import { suggestFilterableColumns } from '../../setup/suggest.js';
-import { parseZoneLessTimestampAsUtc } from '../../db/postgres.adapter.js';
+import { parseZoneLessTimestampAsUtc, PostgresAdapter } from '../../db/postgres.adapter.js';
 
 function createMockDbAdapter(overrides: Partial<DatabaseAdapter> = {}): DatabaseAdapter {
   return {
@@ -1558,6 +1558,65 @@ describe('inventory routes', () => {
     );
     expect(listResponse.json().items[0].images).toEqual(['https://example.com/image.jpg']);
     expect(itemResponse.json().images).toEqual(['https://example.com/image.jpg']);
+
+    await app.close();
+  });
+
+  // #40616: text keys differing only by a trailing space are two parents.
+  it('keeps photos and attributes of "SKU" and "SKU " apart on one page (#40616)', async () => {
+    const rows = ['SKU', 'SKU '].map((sku, index) => ({
+      id: String(index + 1),
+      sku,
+      name: 'Item',
+      price: 10,
+    }));
+    // The real adapter over a stub driver that matches `text` keys exactly.
+    const adapter = new PostgresAdapter({} as ConstructorParameters<typeof PostgresAdapter>[0]);
+    Object.assign(adapter, {
+      db: {
+        raw: async (_sql: string, parentIds: string[]) => ({
+          rows: rows
+            .filter((row) => parentIds.includes(row.sku))
+            .map((row) => ({ url: `https://example.com/${row.id}.jpg`, __fk: row.sku })),
+          fields: [{ name: '__fk', dataTypeID: 25 }],
+        }),
+      },
+    });
+    const relation = {
+      table: 'Image',
+      foreignKey: 'sku',
+      referenceKey: 'sku',
+      fields: { url: 'url' },
+    };
+    const app = Fastify();
+    registerInventoryRoutes(app, {
+      dbAdapter: createMockDbAdapter({
+        query: vi.fn().mockResolvedValue({ rows, total: 2 }),
+        queryById: vi.fn().mockImplementation(async (_table, _column, id: string) => {
+          return rows.find((row) => row.id === id) ?? null;
+        }),
+        queryRelation: adapter.queryRelation.bind(adapter),
+      }),
+      resourceConfig: {
+        ...testConfig,
+        relations: {
+          images: { ...relation, imageUrlField: 'url' },
+          flat: { ...relation, flatten: 'url' },
+          generic: relation,
+        },
+      },
+    });
+
+    const list = await app.inject({ method: 'GET', url: '/inventory' });
+    const details = await Promise.all(
+      rows.map((row) => app.inject({ method: 'GET', url: `/inventory/${row.id}` })),
+    );
+
+    const own = rows.map((row) => `https://example.com/${row.id}.jpg`);
+    expect(list.json().items).toMatchObject(
+      own.map((url) => ({ images: [url], attributes: { flat: [url], generic: [{ url }] } })),
+    );
+    expect(details.map((detail) => detail.json())).toEqual(list.json().items);
 
     await app.close();
   });

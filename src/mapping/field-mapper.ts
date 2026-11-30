@@ -498,11 +498,6 @@ export function getStatusFilterPredicate(
   return sourceValues ? { kind: 'in', values: sourceValues } : { kind: 'none' };
 }
 
-/** Match PostgreSQL character(n) keys without stripping significant non-space characters. */
-export function relationKey(value: unknown): string {
-  return String(value).replace(/ +$/, '');
-}
-
 export function mapRowToInventoryItem(
   row: Record<string, unknown>,
   config: InventoryResourceConfig,
@@ -545,7 +540,7 @@ export function mapRowToInventoryItem(
     for (const [relationName, relationConfig] of Object.entries(config.relations)) {
       const relData = relationData.get(relationName);
       const referenceValue = resolveColumnValue(row, relationConfig.referenceKey);
-      const relRows = relData?.get(relationKey(referenceValue)) ?? [];
+      const relRows = relData?.get(String(referenceValue)) ?? [];
 
       if (relationConfig.imageUrlField) {
         for (const relationRow of relRows) {
@@ -835,7 +830,7 @@ export function getMappedImageValues(
   for (const [relationName, relationConfig] of getRelationConfigs(resourceConfig)) {
     if (!relationConfig.imageUrlField) continue;
     const referenceValue = resolveColumnValue(row, relationConfig.referenceKey);
-    const relationRows = relationData.get(relationName)?.get(relationKey(referenceValue)) ?? [];
+    const relationRows = relationData.get(relationName)?.get(String(referenceValue)) ?? [];
     values.push(...relationRows.map((relationRow) => relationRow[relationConfig.imageUrlField!]));
   }
 

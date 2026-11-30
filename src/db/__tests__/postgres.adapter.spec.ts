@@ -1,3 +1,4 @@
+import pg from 'pg';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseConfig, InventoryResourceConfig } from '../../config/config.types.js';
 import {
@@ -924,12 +925,19 @@ describe('PostgresAdapter relation ordering', () => {
     expect([...result.keys()]).toEqual(['1']);
   });
 
-  it.each(['AB12', 'AB12    '])(
-    'maps padded character foreign keys to photos for parent %j',
-    async (parentId) => {
+  it.each([
+    { parentId: 'AB12', childKey: 'AB12      ' },
+    { parentId: 'AB12    ', childKey: 'AB12      ' },
+    { parentId: ' AB12    ', childKey: ' AB12     ' },
+    { parentId: 'AB12\t', childKey: 'AB12\t     ' },
+    { parentId: 'AB12\u00a0', childKey: 'AB12\u00a0     ' },
+  ])(
+    'maps padded character foreign keys to photos for parent $parentId',
+    async ({ parentId, childKey }) => {
       const adapter = createAdapterForRelationQuery();
       rawMock.mockResolvedValue({
-        rows: [{ url: 'https://x/1.jpg', __fk: 'AB12      ' }],
+        rows: [{ url: 'https://x/1.jpg', __fk: childKey }],
+        fields: [{ name: '__fk', dataTypeID: pg.types.builtins.BPCHAR }],
       });
       const config: InventoryResourceConfig = {
         table: 'cars',
@@ -954,11 +962,61 @@ describe('PostgresAdapter relation ordering', () => {
       const row = { id: 1, sku: parentId, title: 'Car', price: 100 };
       const relations = new Map([['photos', photos]]);
 
-      expect([...photos.keys()]).toEqual(['AB12']);
+      expect([...photos.keys()]).toEqual([parentId]);
       expect(mapRowToInventoryItem(row, config, relations).images).toEqual(['https://x/1.jpg']);
       expect(getMappedImageValues(row, config, relations)).toEqual(['https://x/1.jpg']);
     },
   );
+
+  const { TEXT, VARCHAR, BPCHAR, INT4 } = pg.types.builtins;
+
+  // #40616: only the child key type says whether a trailing space is identity.
+  // `owners` maps each parent that must receive rows to the child key it owns.
+  it.each<{ oid: number; keys: unknown[]; parents: string[]; owners: Record<string, unknown> }>([
+    {
+      oid: TEXT,
+      keys: ['SKU', 'SKU '],
+      parents: ['SKU', 'SKU '],
+      owners: { SKU: 'SKU', 'SKU ': 'SKU ' },
+    },
+    {
+      oid: VARCHAR,
+      keys: ['SKU', 'SKU '],
+      parents: ['SKU', 'SKU '],
+      owners: { SKU: 'SKU', 'SKU ': 'SKU ' },
+    },
+    { oid: TEXT, keys: ['SKU'], parents: ['SKU ', 'SKU'], owners: { SKU: 'SKU' } },
+    {
+      oid: BPCHAR,
+      keys: ['SKU  '],
+      parents: ['SKU', 'SKU '],
+      owners: { SKU: 'SKU  ', 'SKU ': 'SKU  ' },
+    },
+    { oid: BPCHAR, keys: ['SKU  '], parents: [' SKU', 'SKU\t', 'SKU\u00a0'], owners: {} },
+    { oid: INT4, keys: [7], parents: ['7 '], owners: { '7 ': 7 } },
+  ])('matches type $oid child keys $keys to parents $parents', async (testCase) => {
+    const adapter = createAdapterForRelationQuery();
+    rawMock.mockResolvedValue({
+      rows: testCase.keys.map((key) => ({ key, __fk: key })),
+      fields: [
+        { name: 'key', dataTypeID: TEXT },
+        { name: '__fk', dataTypeID: testCase.oid },
+      ],
+    });
+
+    const related = await adapter.queryRelation({
+      table: 'Image',
+      foreignKey: 'sku',
+      parentIds: testCase.parents,
+      fields: { key: 'sku' },
+    });
+
+    expect(Object.fromEntries(related)).toEqual(
+      Object.fromEntries(
+        Object.entries(testCase.owners).map(([parent, key]) => [parent, [{ key }]]),
+      ),
+    );
+  });
 });
 
 describe('resolveCountLimit', () => {

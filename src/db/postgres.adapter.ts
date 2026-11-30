@@ -15,7 +15,6 @@ import type {
 } from './adapter.interface.js';
 import {
   normalizeStatusValue,
-  relationKey,
   STATUS_VALUE_BTRIM_CHARS_SQL,
   statusValueCaseFoldSql,
 } from '../mapping/field-mapper.js';
@@ -154,6 +153,11 @@ function isUncoercibleValueError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
   const code = Reflect.get(error, 'code');
   return code === '22P02' || code === '22003';
+}
+
+/** A relation key without the trailing ASCII spaces `character(n)` pads and ignores. */
+function unpaddedRelationKey(value: unknown): string {
+  return String(value).replace(/ +$/, '');
 }
 
 function escapeLikePattern(value: unknown): string {
@@ -552,12 +556,13 @@ export class PostgresAdapter implements DatabaseAdapter {
       `${escapedFilter ? ` AND (${escapedFilter})` : ''}) AS "__bounded" ` +
       `WHERE "__rn" <= ${RELATION_ROWS_PER_PARENT_LIMIT} ORDER BY "__fk", "__rn"`;
 
-    let rawResult: { rows: Record<string, unknown>[] };
+    type RelationResult = {
+      rows: Record<string, unknown>[];
+      fields?: { name: string; dataTypeID: number }[];
+    };
+    let rawResult: RelationResult;
     try {
-      rawResult = await db.raw<{ rows: Record<string, unknown>[] }>(
-        boundedSql(foreignKey),
-        query.parentIds,
-      );
+      rawResult = await db.raw<RelationResult>(boundedSql(foreignKey), query.parentIds);
     } catch (error) {
       // A parent id that cannot coerce onto the child FK's type (text SKU
       // "DRAFT-99" against an integer FK, or a bigint against an integer FK)
@@ -565,22 +570,37 @@ export class PostgresAdapter implements DatabaseAdapter {
       // so the dirty id is simply a miss and clean parents still get their
       // rows. The indexed comparison above stays the fast path (#32165).
       if (!isUncoercibleValueError(error)) throw error;
-      rawResult = await db.raw<{ rows: Record<string, unknown>[] }>(
+      rawResult = await db.raw<RelationResult>(
         boundedSql(`${foreignKey}::text`),
         query.parentIds.map(String),
       );
     }
-    const rows = rawResult.rows;
 
-    for (const row of rows) {
-      const fk = relationKey(row['__fk']);
+    // `text` and `varchar` child keys compare exactly, so 'SKU' and 'SKU ' are
+    // different parents (#40616). Other key types keep disregarding trailing
+    // spaces, as `character(n)` does (#35812). PostgreSQL's row description
+    // reports a domain as its base type.
+    const keyType = rawResult.fields?.find((field) => field.name === '__fk')?.dataTypeID;
+    const matchKey =
+      keyType === pg.types.builtins.TEXT || keyType === pg.types.builtins.VARCHAR
+        ? String
+        : unpaddedRelationKey;
+
+    const rowsByChildKey = new Map<string, Record<string, unknown>[]>();
+    for (const row of rawResult.rows) {
+      const childKey = matchKey(row['__fk']);
       delete row['__fk'];
-      const existing = result.get(fk);
+      const existing = rowsByChildKey.get(childKey);
       if (existing) {
         existing.push(row);
       } else {
-        result.set(fk, [row]);
+        rowsByChildKey.set(childKey, [row]);
       }
+    }
+
+    for (const parentId of query.parentIds) {
+      const related = rowsByChildKey.get(matchKey(parentId));
+      if (related) result.set(String(parentId), related);
     }
 
     return result;

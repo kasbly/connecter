@@ -930,13 +930,11 @@ describe('mapRowToInventoryItem', () => {
   });
 
   it.each([
-    { reference: 'AB12    ', key: 'AB12' },
-    { reference: ' AB12    ', key: ' AB12' },
-    { reference: 'AB12\t', key: 'AB12\t' },
-    { reference: 'AB12\u00a0', key: 'AB12\u00a0' },
+    { reference: 'SKU', features: ['ABS'] },
+    { reference: 'SKU ', features: [] },
   ])(
-    'looks up flattened features using only ASCII space padding ($reference)',
-    ({ reference, key }) => {
+    'looks relations up by the exact parent reference "$reference" (#40616)',
+    ({ reference, features }) => {
       const config: InventoryResourceConfig = {
         ...baseConfig,
         relations: {
@@ -949,7 +947,7 @@ describe('mapRowToInventoryItem', () => {
           },
         },
       };
-      const relations = new Map([['features', new Map([[key, [{ name: 'ABS' }]]])]]);
+      const relations = new Map([['features', new Map([['SKU', [{ name: 'ABS' }]]])]]);
 
       expect(
         mapRowToInventoryItem(
@@ -957,7 +955,7 @@ describe('mapRowToInventoryItem', () => {
           config,
           relations,
         ).attributes.features,
-      ).toEqual(['ABS']);
+      ).toEqual(features);
     },
   );
 });
