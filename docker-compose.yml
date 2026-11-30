@@ -50,7 +50,9 @@ services:
       start_period: 10s
     networks:
       connector_network:
-        ipv4_address: 172.30.0.3
+        # .3 of CONNECTOR_NETWORK_SUBNET. Must stay in lockstep with that
+        # /24 and with CONNECTOR_CADDY_IPV4 (.2); see .env.example.
+        ipv4_address: ${CONNECTOR_IPV4:-172.30.0.3}
 
   caddy:
     image: caddy:2.10-alpine
@@ -76,7 +78,8 @@ services:
         condition: service_started
     networks:
       connector_network:
-        ipv4_address: 172.30.0.2
+        # Exact address `server.trustedProxies` must list for bundled Caddy.
+        ipv4_address: ${CONNECTOR_CADDY_IPV4:-172.30.0.2}
 
 volumes:
   caddy_data:
@@ -86,4 +89,8 @@ networks:
   connector_network:
     ipam:
       config:
-        - subnet: 172.30.0.0/24
+        # Override when this /24 is already claimed on the host ("Pool overlaps
+        # with other one on this address space"). Caddy stays .2 and the
+        # connector .3 of the new range; recreate with `docker compose down &&
+        # docker compose up -d` after changing it.
+        - subnet: ${CONNECTOR_NETWORK_SUBNET:-172.30.0.0/24}

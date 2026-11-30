@@ -101,9 +101,15 @@ export function getRelationSearchExpressions(
 
     const relationSchema = relation.schema ?? config.schema ?? 'public';
     const inventorySchema = config.schema ?? 'public';
+    const relationTable = `${quoteIdentifier(relationSchema)}.${quoteIdentifier(relation.table)}`;
+    // A table-qualified filter (`"features".enabled`) is valid against the
+    // source table, but PostgreSQL cannot resolve that name after the child is
+    // aliased as `__kasbly_search_relation`. Apply the filter first, then alias.
+    const relationFrom = relation.filter
+      ? `(SELECT * FROM ${relationTable} WHERE (${relation.filter}))`
+      : relationTable;
 
     // Placeholder escaping happens once, in the adapter, for the whole expression.
-    const relationFilter = relation.filter ? ` AND (${relation.filter})` : '';
     const orderByClause = flattenedRelationSearchOrderBy(
       relation.foreignKey,
       flattenedColumn,
@@ -114,8 +120,8 @@ export function getRelationSearchExpressions(
       expression:
         `COALESCE((SELECT string_agg(${RELATION_SEARCH_ALIAS}_bounded.value, ' ') FROM (` +
         `SELECT ${RELATION_SEARCH_ALIAS}.${flattenedColumn}::text AS value ` +
-        `FROM ${quoteIdentifier(relationSchema)}.${quoteIdentifier(relation.table)} AS ${RELATION_SEARCH_ALIAS} ` +
-        `WHERE ${RELATION_SEARCH_ALIAS}.${relation.foreignKey} = ${quoteIdentifier(inventorySchema)}.${quoteIdentifier(config.table)}.${relation.referenceKey}${relationFilter} ` +
+        `FROM ${relationFrom} AS ${RELATION_SEARCH_ALIAS} ` +
+        `WHERE ${RELATION_SEARCH_ALIAS}.${relation.foreignKey} = ${quoteIdentifier(inventorySchema)}.${quoteIdentifier(config.table)}.${relation.referenceKey} ` +
         `ORDER BY ${orderByClause} ` +
         `LIMIT ${RELATION_ROWS_PER_PARENT_LIMIT}) AS ${RELATION_SEARCH_ALIAS}_bounded), '')`,
     });

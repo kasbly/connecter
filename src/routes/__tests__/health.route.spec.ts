@@ -256,6 +256,61 @@ describe('health route', () => {
     });
   });
 
+  it('keeps a flattened relation with a table-qualified filter searchable and healthy (#40614)', async () => {
+    const app = Fastify();
+    const dbAdapter = createHealthAdapter(true);
+    dbAdapter.queryRelation = vi.fn().mockResolvedValue(new Map());
+    const probeSearchableColumns = vi.fn().mockResolvedValue(undefined);
+    dbAdapter.probeSearchableColumns = probeSearchableColumns;
+    const filter = '"features".enabled IS TRUE';
+    const resource = {
+      ...inventoryResource,
+      searchableColumns: ['title'],
+      relations: {
+        features: {
+          table: 'features',
+          foreignKey: 'listing_id',
+          referenceKey: 'id',
+          fields: { name: 'name' },
+          flatten: 'name',
+          filter,
+        },
+      },
+    };
+    registerHealthRoute(app, dbAdapter, createResourceHealthCheck(dbAdapter, resource));
+
+    const response = await app.inject({ method: 'GET', url: '/diagnostics' });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ status: 'ok', resources: 'ok' });
+    expect(response.json()).not.toHaveProperty('unsearchableRelations');
+    expect(dbAdapter.queryRelation).toHaveBeenCalledWith({
+      table: 'features',
+      foreignKey: 'listing_id',
+      parentIds: [],
+      fields: { name: 'name' },
+      filter,
+      orderBy: undefined,
+    });
+    const searchColumns = probeSearchableColumns.mock.calls.flatMap(
+      ([query]) => query.columns as string[],
+    );
+    expect(searchColumns.some((column) => column.includes(filter))).toBe(true);
+    expect(
+      searchColumns.some((column) =>
+        column.includes(
+          'FROM (SELECT * FROM "public"."features" WHERE ("features".enabled IS TRUE)) AS __kasbly_search_relation',
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      searchColumns.some((column) =>
+        /AS __kasbly_search_relation WHERE .*AND \("features"\.enabled IS TRUE\)/.test(column),
+      ),
+    ).toBe(false);
+    await app.close();
+  });
+
   it('probes a relation with no explicit schema in the resource\'s own non-public schema, not "public" (#28100)', async () => {
     const dbAdapter = createHealthAdapter(true);
     dbAdapter.queryRelation = vi.fn().mockResolvedValue(new Map());

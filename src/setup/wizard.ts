@@ -588,13 +588,47 @@ export function shouldDefaultToTls(host: string): boolean {
   return !isLoopbackHost(host);
 }
 
+/** Default Compose IPAM subnet; override with CONNECTOR_NETWORK_SUBNET when it overlaps. */
+export const DEFAULT_COMPOSE_NETWORK_SUBNET = '172.30.0.0/24';
+/** Caddy's static address on the default subnet (.2 of the /24). */
+export const DEFAULT_COMPOSE_CADDY_IPV4 = '172.30.0.2';
+/** Connector's static address on the default subnet (.3 of the /24). */
+export const DEFAULT_COMPOSE_CONNECTOR_IPV4 = '172.30.0.3';
+
+export interface ComposeNetworkAddresses {
+  subnet: string;
+  caddyIpv4: string;
+  connectorIpv4: string;
+}
+
 /**
- * Fixed internal address of the Caddy container in the bundled Compose
- * deployment (`docker-compose.yml`). Trusting exactly this address keeps
- * forwarded client IPs — and therefore per-IP rate limiting and the audit
- * trail — honest for the deployment the wizard tells the operator to run.
+ * Parse an IPv4 /24 whose last octet is 0. Caddy is always .2 and the
+ * connector .3 so `server.trustedProxies` stays an exact host, not a range.
  */
-const BUNDLED_PROXY_ADDRESS = '172.30.0.2';
+export function parseComposeNetworkSubnet(value: string): ComposeNetworkAddresses | undefined {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/24$/.exec(value.trim());
+  if (!match) return undefined;
+  const octets = [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4])];
+  if (octets.some((n) => n > 255) || octets[3] !== 0) return undefined;
+  const prefix = `${octets[0]}.${octets[1]}.${octets[2]}`;
+  return { subnet: `${prefix}.0/24`, caddyIpv4: `${prefix}.2`, connectorIpv4: `${prefix}.3` };
+}
+
+export function composeNetworkAddressesFromEnv(
+  env: Record<string, string | undefined>,
+): ComposeNetworkAddresses {
+  return (
+    parseComposeNetworkSubnet(env['CONNECTOR_NETWORK_SUBNET'] ?? '') ?? {
+      subnet: DEFAULT_COMPOSE_NETWORK_SUBNET,
+      caddyIpv4: DEFAULT_COMPOSE_CADDY_IPV4,
+      connectorIpv4: DEFAULT_COMPOSE_CONNECTOR_IPV4,
+    }
+  );
+}
+
+function isBundledCaddyAddress(existing: string | undefined, caddyIpv4: string): boolean {
+  return existing === caddyIpv4 || existing === DEFAULT_COMPOSE_CADDY_IPV4;
+}
 
 /** Default `server.port` / Compose health-check and Caddy upstream port. */
 const DEFAULT_LISTEN_PORT = 4000;
@@ -629,6 +663,26 @@ export type ProxyTopology = 'bundled' | 'custom' | 'none';
 interface ProxyTopologySelection {
   topology: ProxyTopology;
   trustedProxies: string | undefined;
+  composeNetwork?: ComposeNetworkAddresses;
+}
+
+async function collectComposeNetwork(
+  proposed: ComposeNetworkAddresses,
+): Promise<ComposeNetworkAddresses> {
+  const keep = await confirm({
+    message: `Use Docker network subnet ${proposed.subnet}? Change it if compose reports a pool overlap.`,
+    default: true,
+  });
+  if (keep) return proposed;
+  const subnet = await input({
+    message: 'Docker network subnet for this Compose project (IPv4 /24):',
+    default: proposed.subnet,
+    validate: (value) =>
+      parseComposeNetworkSubnet(value)
+        ? true
+        : 'Enter an IPv4 /24 such as 172.30.0.0/24 whose last octet is 0.',
+  });
+  return parseComposeNetworkSubnet(subnet) ?? proposed;
 }
 
 /**
@@ -638,17 +692,21 @@ interface ProxyTopologySelection {
  *
  * The choice also decides the start recipe the wizard recommends at the end:
  * only `bundled` starts the Compose file's Caddy service, which is the only
- * topology Caddy's fixed internal address (172.30.0.2) is meaningful for.
+ * topology Caddy's internal address is meaningful for.
  */
 async function collectTrustedProxies(
   existing: string | undefined,
   existingBind?: string,
+  existingEnv: Record<string, string | undefined> = {},
 ): Promise<ProxyTopologySelection> {
+  const proposedNetwork = composeNetworkAddressesFromEnv(existingEnv);
+  const bundledCaddyAddress = proposedNetwork.caddyIpv4;
+  const bundledProxy = isBundledCaddyAddress(existing, bundledCaddyAddress);
   const topology = await select({
     message: 'Which reverse proxy will sit in front of the connector?',
     choices: [
       {
-        name: `The bundled Docker HTTPS proxy — Caddy at ${BUNDLED_PROXY_ADDRESS} (recommended)`,
+        name: `The bundled Docker HTTPS proxy — Caddy at ${bundledCaddyAddress} (recommended)`,
         value: 'bundled' as const,
       },
       { name: 'A different proxy (enter its IPs/CIDRs)', value: 'custom' as const },
@@ -662,17 +720,20 @@ async function collectTrustedProxies(
         ? existingBind === '0.0.0.0'
           ? ('none' as const)
           : ('bundled' as const)
-        : existing === BUNDLED_PROXY_ADDRESS
+        : bundledProxy
           ? ('bundled' as const)
           : ('custom' as const),
   });
 
   if (topology === 'none') return { topology, trustedProxies: undefined };
-  if (topology === 'bundled') return { topology, trustedProxies: BUNDLED_PROXY_ADDRESS };
+  if (topology === 'bundled') {
+    const composeNetwork = await collectComposeNetwork(proposedNetwork);
+    return { topology, trustedProxies: composeNetwork.caddyIpv4, composeNetwork };
+  }
 
   const proxies = await input({
     message: 'Trusted proxy IPs/CIDRs (comma-separated):',
-    default: existing === BUNDLED_PROXY_ADDRESS ? undefined : existing,
+    default: bundledProxy ? undefined : existing,
     validate: (value) =>
       value.trim() ? true : 'Enter the direct proxy IPs/CIDRs, or choose "None" instead.',
   });
@@ -1998,9 +2059,14 @@ export async function runWizard(): Promise<void> {
   // attributed to Caddy's internal address — so `custom`/`none` skip the
   // prompt entirely rather than demanding a domain the printed instructions
   // never use.
-  const { topology: proxyTopology, trustedProxies } = await collectTrustedProxies(
+  const {
+    topology: proxyTopology,
+    trustedProxies,
+    composeNetwork,
+  } = await collectTrustedProxies(
     existingConfig?.server.trustedProxies,
     existingEnv['CONNECTOR_BIND']?.trim(),
+    existingEnv,
   );
   const connectorDomain =
     proxyTopology === 'bundled'
@@ -2295,6 +2361,22 @@ export async function runWizard(): Promise<void> {
     // docker-compose.yml applies this only inside the connector container;
     // retain DB_HOST for host-side setup and validation commands.
     CONNECTOR_CONTAINER_DB_HOST: dockerLoopbackDbTrap ? 'host.docker.internal' : null,
+    // Compose IPAM + static addresses. Unset keeps the shipped 172.30.0.0/24
+    // so existing installs are unchanged; a non-default /24 writes all three
+    // so Caddy, the connector, and trustedProxies stay on the same range.
+    ...(proxyTopology === 'bundled'
+      ? composeNetwork && composeNetwork.subnet !== DEFAULT_COMPOSE_NETWORK_SUBNET
+        ? {
+            CONNECTOR_NETWORK_SUBNET: composeNetwork.subnet,
+            CONNECTOR_CADDY_IPV4: composeNetwork.caddyIpv4,
+            CONNECTOR_IPV4: composeNetwork.connectorIpv4,
+          }
+        : {
+            CONNECTOR_NETWORK_SUBNET: null,
+            CONNECTOR_CADDY_IPV4: null,
+            CONNECTOR_IPV4: null,
+          }
+      : {}),
   });
   // The inventory probe uses a directly constructed adapter, so it never
   // parses auth with the entered secret. Refuse to write if loadConfig would
@@ -2349,7 +2431,7 @@ export async function runWizard(): Promise<void> {
   // Topology-specific: only `bundled` starts the Compose file's Caddy
   // service, which is the only deployment `docker compose up -d` is correct
   // for. `custom`/`none` traffic reaches the connector directly (or from the
-  // operator's own proxy) rather than from Caddy at 172.30.0.2, so starting
+  // operator's own proxy) rather than from Caddy's internal address, so starting
   // Caddy anyway would put an untrusted hop in front of the connector.
   // Compose reads env_file and interpolated service settings only when creating
   // containers. Compare parsed values so quoting/comment-only rewrites still
@@ -2362,12 +2444,21 @@ export async function runWizard(): Promise<void> {
   ].some((key) => existingEnv[key] !== nextEnv[key]);
   const domainChanged = existingEnv['CONNECTOR_DOMAIN'] !== nextEnv['CONNECTOR_DOMAIN'];
   const listenPortChanged = existingEnv['CONNECTOR_PORT'] !== nextEnv['CONNECTOR_PORT'];
+  const composeNetworkChanged = [
+    'CONNECTOR_NETWORK_SUBNET',
+    'CONNECTOR_CADDY_IPV4',
+    'CONNECTOR_IPV4',
+  ].some((key) => existingEnv[key] !== nextEnv[key]);
   const needsRecreate = environmentChanged || hasCustomConfigPath;
-  const dockerReloadCommand = needsRecreate
-    ? `docker compose up -d --force-recreate connector${
-        proxyTopology === 'bundled' && (domainChanged || listenPortChanged) ? ' caddy' : ''
-      }`
-    : 'docker compose restart connector';
+  // IPAM cannot be updated in place; a subnet change has to replace the network.
+  const dockerReloadCommand =
+    proxyTopology === 'bundled' && composeNetworkChanged
+      ? 'docker compose down && docker compose up -d'
+      : needsRecreate
+        ? `docker compose up -d --force-recreate connector${
+            proxyTopology === 'bundled' && (domainChanged || listenPortChanged) ? ' caddy' : ''
+          }`
+        : 'docker compose restart connector';
   const listenPort = config.server.port;
   if (proxyTopology === 'bundled') {
     console.log(
@@ -2406,7 +2497,7 @@ export async function runWizard(): Promise<void> {
     );
     console.log(
       '   Make sure PostgreSQL accepts connections from the Docker bridge network ' +
-        '(172.30.0.0/24), not only 127.0.0.1 — set listen_addresses in postgresql.conf and add ' +
+        `(${composeNetworkAddressesFromEnv(nextEnv).subnet}), not only 127.0.0.1 — set listen_addresses in postgresql.conf and add ` +
         'a matching pg_hba.conf entry, then restart PostgreSQL.',
     );
   }

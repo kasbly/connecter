@@ -243,6 +243,38 @@ describe('buildQuery', () => {
     expect(column).not.toContain('DROP');
   });
 
+  it('evaluates a table-qualified relation filter before aliasing the search subquery (#40614)', () => {
+    const result = buildQuery(
+      { search: 'waterproof' },
+      {
+        ...baseConfig,
+        searchableColumns: undefined,
+        relations: {
+          features: {
+            table: 'features',
+            foreignKey: 'listing_id',
+            referenceKey: 'id',
+            fields: { name: 'name' },
+            flatten: 'name',
+            filter: '"features".enabled IS TRUE',
+          },
+        },
+      },
+    );
+    const column = result.conditions.find((condition) =>
+      condition.column.includes('features'),
+    )?.column;
+
+    expect(column).toBeDefined();
+    expect(column).toContain(
+      'FROM (SELECT * FROM "public"."features" WHERE ("features".enabled IS TRUE)) AS __kasbly_search_relation',
+    );
+    expect(column).toContain('WHERE __kasbly_search_relation.listing_id = "public"."Car".id');
+    expect(column).not.toMatch(
+      /AS __kasbly_search_relation WHERE .*AND \("features"\.enabled IS TRUE\)/,
+    );
+  });
+
   it('searches flattened relations with quoted schema and table names', () => {
     const result = buildQuery(
       { search: 'leather' },

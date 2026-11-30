@@ -35,6 +35,11 @@ import {
   isPublicHostname,
   loadExistingSetupConfig,
   mergeEnvironmentFile,
+  parseComposeNetworkSubnet,
+  composeNetworkAddressesFromEnv,
+  DEFAULT_COMPOSE_NETWORK_SUBNET,
+  DEFAULT_COMPOSE_CADDY_IPV4,
+  DEFAULT_COMPOSE_CONNECTOR_IPV4,
   quoteIfNeeded,
   readCaCertificate,
   serializeEnvValue,
@@ -855,6 +860,53 @@ describe('isPlaceholderApiKey / isPlaceholderDomain', () => {
     expect(isPlaceholderDomain('Connector.Example.com ')).toBe(true);
     expect(isPlaceholderDomain('connector.merchant.example')).toBe(false);
     expect(isPlaceholderDomain(undefined)).toBe(false);
+  });
+});
+
+describe('parseComposeNetworkSubnet', () => {
+  it('derives Caddy .2 and connector .3 from an IPv4 /24', () => {
+    expect(parseComposeNetworkSubnet('172.31.0.0/24')).toEqual({
+      subnet: '172.31.0.0/24',
+      caddyIpv4: '172.31.0.2',
+      connectorIpv4: '172.31.0.3',
+    });
+    expect(parseComposeNetworkSubnet(' 10.20.30.0/24 ')).toEqual({
+      subnet: '10.20.30.0/24',
+      caddyIpv4: '10.20.30.2',
+      connectorIpv4: '10.20.30.3',
+    });
+    expect(parseComposeNetworkSubnet(DEFAULT_COMPOSE_NETWORK_SUBNET)).toEqual({
+      subnet: DEFAULT_COMPOSE_NETWORK_SUBNET,
+      caddyIpv4: DEFAULT_COMPOSE_CADDY_IPV4,
+      connectorIpv4: DEFAULT_COMPOSE_CONNECTOR_IPV4,
+    });
+  });
+
+  it.each(['172.30.0.0/16', '172.30.0.1/24', '172.30.0.0', '999.0.0.0/24', '', 'reader'])(
+    'rejects %j',
+    (value) => {
+      expect(parseComposeNetworkSubnet(value)).toBeUndefined();
+    },
+  );
+
+  it('falls back to the shipped subnet when CONNECTOR_NETWORK_SUBNET is unset or invalid', () => {
+    expect(composeNetworkAddressesFromEnv({})).toEqual({
+      subnet: DEFAULT_COMPOSE_NETWORK_SUBNET,
+      caddyIpv4: DEFAULT_COMPOSE_CADDY_IPV4,
+      connectorIpv4: DEFAULT_COMPOSE_CONNECTOR_IPV4,
+    });
+    expect(composeNetworkAddressesFromEnv({ CONNECTOR_NETWORK_SUBNET: 'reader' })).toEqual({
+      subnet: DEFAULT_COMPOSE_NETWORK_SUBNET,
+      caddyIpv4: DEFAULT_COMPOSE_CADDY_IPV4,
+      connectorIpv4: DEFAULT_COMPOSE_CONNECTOR_IPV4,
+    });
+    expect(composeNetworkAddressesFromEnv({ CONNECTOR_NETWORK_SUBNET: '192.168.50.0/24' })).toEqual(
+      {
+        subnet: '192.168.50.0/24',
+        caddyIpv4: '192.168.50.2',
+        connectorIpv4: '192.168.50.3',
+      },
+    );
   });
 });
 
@@ -7570,10 +7622,11 @@ describe('runWizard', () => {
   });
 
   // #27229: only the bundled Caddy topology's traffic actually arrives from
-  // Caddy's fixed address (172.30.0.2). Telling a "custom"/"none" operator to
-  // run `docker compose up -d` anyway starts a proxy the connector no longer
-  // trusts, so every request collapses onto Caddy's IP for rate limiting and
-  // the audit log. These three cases pin the topology-specific next steps.
+  // Caddy's internal address (CONNECTOR_CADDY_IPV4, default 172.30.0.2). Telling
+  // a "custom"/"none" operator to run `docker compose up -d` anyway starts a
+  // proxy the connector no longer trusts, so every request collapses onto
+  // Caddy's IP for rate limiting and the audit log. These three cases pin the
+  // topology-specific next steps.
   describe('topology-specific "next steps" (#27229)', () => {
     /** Minimal happy-path prompt wiring shared by the three topology cases below. */
     function mockMinimalRunPrompts(
@@ -7643,6 +7696,17 @@ describe('runWizard', () => {
       const caddyfile = readFileSync(join(connectorRoot, 'Caddyfile'), 'utf-8');
       expect(caddyfile).toContain('{$CONNECTOR_PORT:4000}');
       expect(caddyfile).not.toContain('connector:4000');
+    });
+
+    it('interpolates the Compose subnet and static addresses so two projects can coexist (#40615)', () => {
+      const connectorRoot = fileURLToPath(new URL('../../..', import.meta.url));
+      const compose = readFileSync(join(connectorRoot, 'docker-compose.yml'), 'utf-8');
+      expect(compose).toContain('${CONNECTOR_NETWORK_SUBNET:-172.30.0.0/24}');
+      expect(compose).toContain('${CONNECTOR_CADDY_IPV4:-172.30.0.2}');
+      expect(compose).toContain('${CONNECTOR_IPV4:-172.30.0.3}');
+      expect(compose).not.toContain('ipv4_address: 172.30.0.2');
+      expect(compose).not.toContain('ipv4_address: 172.30.0.3');
+      expect(compose).not.toContain('subnet: 172.30.0.0/24');
     });
 
     it('keeps free-text search disabled when a rerun accepts the saved empty selection', async () => {
@@ -8145,6 +8209,141 @@ describe('runWizard', () => {
         ).toBeUndefined();
         expect(parse(readFileSync(join(directory, '.env'), 'utf-8'))['CONNECTOR_PORT']).toBe(
           '4000',
+        );
+        // Unset keeps docker-compose.yml's shipped 172.30.0.0/24 (#40615).
+        expect(
+          parse(readFileSync(join(directory, '.env'), 'utf-8'))['CONNECTOR_NETWORK_SUBNET'],
+        ).toBeUndefined();
+        expect(
+          parse(readFileSync(join(directory, '.env'), 'utf-8'))['CONNECTOR_CADDY_IPV4'],
+        ).toBeUndefined();
+        expect(
+          parse(readFileSync(join(directory, '.env'), 'utf-8'))['CONNECTOR_IPV4'],
+        ).toBeUndefined();
+        expect(
+          loadExistingSetupConfig(join(directory, 'connector.config.yml'), join(directory, '.env'))
+            .server.trustedProxies,
+        ).toBe(DEFAULT_COMPOSE_CADDY_IPV4);
+      } finally {
+        consoleLog.mockRestore();
+        process.chdir(previousDirectory);
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+
+    it('writes a non-default Compose subnet, matching Caddy/connector IPs, and trustedProxies (#40615)', async () => {
+      const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
+      const previousDirectory = process.cwd();
+      const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      vi.clearAllMocks();
+      mockMinimalRunPrompts('bundled');
+      promptMocks.confirm.mockImplementation(({ message }: { message: string }) => {
+        if (message.startsWith('Does this database require TLS')) return Promise.resolve(false);
+        if (message.startsWith('Use Docker network subnet')) return Promise.resolve(false);
+        return Promise.resolve(true);
+      });
+      const input = promptMocks.input.getMockImplementation()!;
+      promptMocks.input.mockImplementation((prompt) => {
+        if (prompt.message.startsWith('Docker network subnet'))
+          return Promise.resolve('172.31.0.0/24');
+        return input(prompt);
+      });
+
+      try {
+        process.chdir(directory);
+        await runWizard();
+
+        const env = parse(readFileSync(join(directory, '.env'), 'utf-8'));
+        expect(env['CONNECTOR_NETWORK_SUBNET']).toBe('172.31.0.0/24');
+        expect(env['CONNECTOR_CADDY_IPV4']).toBe('172.31.0.2');
+        expect(env['CONNECTOR_IPV4']).toBe('172.31.0.3');
+        expect(
+          loadExistingSetupConfig(join(directory, 'connector.config.yml'), join(directory, '.env'))
+            .server.trustedProxies,
+        ).toBe('172.31.0.2');
+        expect(consoleLog).toHaveBeenCalledWith(
+          expect.stringContaining('Start the connector: docker compose up -d'),
+        );
+
+        consoleLog.mockClear();
+        mockMinimalRunPrompts('bundled');
+        const select = promptMocks.select.getMockImplementation()!;
+        promptMocks.select.mockImplementation((prompt) =>
+          prompt.message.startsWith('Which reverse proxy')
+            ? Promise.resolve(prompt.default)
+            : select(prompt),
+        );
+        promptMocks.confirm.mockImplementation(
+          ({ message, default: answer }: { message: string; default?: boolean }) =>
+            Promise.resolve(
+              message.startsWith('Existing connector configuration') ||
+                (answer ?? !message.startsWith('Does this database require TLS')),
+            ),
+        );
+        await runWizard();
+
+        expect(promptMocks.select).toHaveBeenCalledWith(
+          expect.objectContaining({
+            message: expect.stringContaining('Which reverse proxy'),
+            default: 'bundled',
+          }),
+        );
+        const rerunEnv = parse(readFileSync(join(directory, '.env'), 'utf-8'));
+        expect(rerunEnv['CONNECTOR_NETWORK_SUBNET']).toBe('172.31.0.0/24');
+        expect(rerunEnv['CONNECTOR_CADDY_IPV4']).toBe('172.31.0.2');
+        expect(
+          loadExistingSetupConfig(join(directory, 'connector.config.yml'), join(directory, '.env'))
+            .server.trustedProxies,
+        ).toBe('172.31.0.2');
+        expect(consoleLog).toHaveBeenCalledWith(
+          expect.stringContaining('docker compose restart connector'),
+        );
+        expect(consoleLog).not.toHaveBeenCalledWith(
+          expect.stringContaining('docker compose down && docker compose up -d'),
+        );
+      } finally {
+        consoleLog.mockRestore();
+        process.chdir(previousDirectory);
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+
+    it('replaces the Compose network when the operator picks a different subnet (#40615)', async () => {
+      const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
+      const previousDirectory = process.cwd();
+      const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      vi.clearAllMocks();
+      mockMinimalRunPrompts('bundled');
+
+      try {
+        process.chdir(directory);
+        await runWizard();
+        consoleLog.mockClear();
+        mockMinimalRunPrompts('bundled');
+        promptMocks.confirm.mockImplementation(({ message }: { message: string }) => {
+          if (message.startsWith('Does this database require TLS')) return Promise.resolve(false);
+          if (message.startsWith('Existing connector configuration')) return Promise.resolve(true);
+          if (message.startsWith('Use Docker network subnet')) return Promise.resolve(false);
+          return Promise.resolve(true);
+        });
+        const input = promptMocks.input.getMockImplementation()!;
+        promptMocks.input.mockImplementation((prompt) => {
+          if (prompt.message.startsWith('Docker network subnet'))
+            return Promise.resolve('10.23.0.0/24');
+          return input(prompt);
+        });
+        await runWizard();
+
+        const env = parse(readFileSync(join(directory, '.env'), 'utf-8'));
+        expect(env['CONNECTOR_NETWORK_SUBNET']).toBe('10.23.0.0/24');
+        expect(env['CONNECTOR_CADDY_IPV4']).toBe('10.23.0.2');
+        expect(env['CONNECTOR_IPV4']).toBe('10.23.0.3');
+        expect(
+          loadExistingSetupConfig(join(directory, 'connector.config.yml'), join(directory, '.env'))
+            .server.trustedProxies,
+        ).toBe('10.23.0.2');
+        expect(consoleLog).toHaveBeenCalledWith(
+          expect.stringContaining('docker compose down && docker compose up -d'),
         );
       } finally {
         consoleLog.mockRestore();

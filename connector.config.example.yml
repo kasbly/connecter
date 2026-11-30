@@ -3,8 +3,9 @@ version: 1
 server:
   port: 4000
   host: '0.0.0.0'
-  # The bundled Docker HTTPS deployment uses Caddy at this fixed internal IP.
-  # Keep this value when using docker compose; change it to your own proxy's
+  # The bundled Docker HTTPS deployment uses Caddy at CONNECTOR_CADDY_IPV4
+  # (.2 of CONNECTOR_NETWORK_SUBNET, default 172.30.0.2). Keep this equal to
+  # that address when using docker compose; change it to your own proxy's
   # IP/CIDR only if you replace Caddy. Forwarded headers are trusted only when
   # the direct connection comes from this allowlist.
   trustedProxies: '172.30.0.2'

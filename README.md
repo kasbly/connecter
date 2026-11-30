@@ -438,6 +438,9 @@ rather than comparing the Kasbly token against your status column.
 | `CONNECTOR_DOMAIN`            | Docker   | Public DNS name used by the bundled HTTPS proxy                                                                                                              |
 | `CONNECTOR_BIND`              | No       | Host interface Docker publishes `CONNECTOR_PORT` on (default `127.0.0.1`; `npm run setup` writes `0.0.0.0` for the "None" reverse-proxy topology)            |
 | `CONNECTOR_PORT`              | No       | TCP port Docker publishes, health-checks, and Caddy proxies to; must match `server.port` (default `4000`; `npm run setup` writes the configured listen port) |
+| `CONNECTOR_NETWORK_SUBNET`    | No       | Compose IPAM subnet (default `172.30.0.0/24`). Set a non-overlapping IPv4 /24 when `docker compose up` reports a pool overlap; `npm run setup` writes it     |
+| `CONNECTOR_CADDY_IPV4`        | No       | Static address of the bundled Caddy container (default `172.30.0.2`, always `.2` of the subnet). Must match `server.trustedProxies`                          |
+| `CONNECTOR_IPV4`              | No       | Static address of the connector container (default `172.30.0.3`, always `.3` of the subnet)                                                                  |
 | `CONFIG_PATH`                 | No       | Config file path (default: `./connector.config.yml`); under Docker Compose, the host file to mount (see "Docker HTTPS Deployment")                           |
 
 ## Rotating the API key
@@ -486,10 +489,13 @@ and Kasbly must use the HTTPS URL.
 2. Set `CONNECTOR_DOMAIN` in `.env` to that hostname, for example
    `CONNECTOR_DOMAIN=connector.merchant.example`. `npm run setup` prompts for it and writes it for
    you; set it by hand only on the manual path.
-3. Keep `server.trustedProxies: '172.30.0.2'` in `connector.config.yml`. That is the fixed address
-   of the bundled Caddy container, so client IP forwarding remains trusted only from the proxy.
-   `npm run setup` writes that value when you pick the bundled proxy, and preserves whatever you
-   already have on a rerun.
+3. Keep `server.trustedProxies` equal to Caddy's container address (`CONNECTOR_CADDY_IPV4`,
+   default `172.30.0.2`). That is `.2` of `CONNECTOR_NETWORK_SUBNET`, so client IP forwarding
+   remains trusted only from the proxy. `npm run setup` writes that value when you pick the
+   bundled proxy, and asks before keeping the default `172.30.0.0/24` so a second catalog (or
+   a host whose Docker networks already claim that range) can pick a non-overlapping /24.
+   After changing the subnet, run `docker compose down && docker compose up -d` so Docker
+   replaces the network.
 4. Start the deployment and verify the exact URL to enter in Kasbly Cloud:
 
 ```bash
@@ -571,11 +577,11 @@ npm run validate
 ### Client IP and trusted proxies
 
 The connector does not trust `X-Forwarded-For`/`X-Real-IP` headers unless
-`server.trustedProxies` is set. The bundled Docker HTTPS deployment sets this to Caddy's fixed
-internal address (`172.30.0.2`), so rate limiting and audit logging use the real client IP only for
-requests that Caddy forwarded. If you use a different proxy topology, replace that value with only
-the direct proxy IPs/CIDRs; do not use a broad network range and never trust forwarded headers for
-a directly exposed connector.
+`server.trustedProxies` is set. The bundled Docker HTTPS deployment sets this to Caddy's
+internal address (`CONNECTOR_CADDY_IPV4`, default `172.30.0.2`), so rate limiting and audit
+logging use the real client IP only for requests that Caddy forwarded. If you use a different
+proxy topology, replace that value with only the direct proxy IPs/CIDRs; do not use a broad
+network range and never trust forwarded headers for a directly exposed connector.
 
 ## Development
 
