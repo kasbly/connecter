@@ -83,6 +83,45 @@ interface BackfillCursor {
   omittedSoFar: number;
 }
 
+/**
+ * Bounded match count after wire-contract backfill.
+ *
+ * The adapter's COUNT ceiling comes from the first raw window, and extra
+ * backfill fetches skip counting (#27787). Subtracting every withheld row
+ * from that first-window cap can make `totalPages` smaller than the page
+ * that just returned valid items. When the count is capped, raise the bound
+ * to the raw rows this scan actually read — plus one when more may exist,
+ * matching `resolveCountLimit` — and never advertise fewer pages than a
+ * populated (or still-full capped) page.
+ */
+function boundedServableInventoryTotal(input: {
+  total: number;
+  totalIsCapped: boolean;
+  startOffset: number;
+  rowsExamined: number;
+  exhausted: boolean;
+  omittedFromScan: number;
+  itemsLength: number;
+  page: number;
+  pageSize: number;
+}): { servableTotal: number; totalPages: number } {
+  const scannedBound = input.totalIsCapped
+    ? Math.max(input.total, input.startOffset + input.rowsExamined + (input.exhausted ? 0 : 1))
+    : input.total;
+  let servableTotal = Math.max(scannedBound - input.omittedFromScan, input.itemsLength);
+  if (input.itemsLength > 0 && input.pageSize > 0) {
+    const minPages =
+      input.totalIsCapped && input.itemsLength === input.pageSize && !input.exhausted
+        ? input.page + 1
+        : input.page;
+    servableTotal = Math.max(servableTotal, (minPages - 1) * input.pageSize + 1);
+  }
+  return {
+    servableTotal,
+    totalPages: input.pageSize > 0 ? Math.ceil(servableTotal / input.pageSize) : 0,
+  };
+}
+
 export function registerInventoryRoutes(app: FastifyInstance, deps: InventoryDeps): void {
   const { dbAdapter, resourceConfig, getResourceHealth } = deps;
 
@@ -346,9 +385,22 @@ export function registerInventoryRoutes(app: FastifyInstance, deps: InventoryDep
       // this page — and every later page — will not deliver (#25791). Tallied
       // over every row examined while backfilling this page (#25984) plus
       // withheld rows already recorded on earlier pages of this scan (#26695),
-      // not just the rows the initial fetch happened to return.
+      // not just the rows the initial fetch happened to return. When that
+      // subtraction would hide the page just served (or the next page of a
+      // still-full capped scan), raise the bound from the raw window the
+      // backfill actually read instead of the first-fetch COUNT ceiling.
       const omittedCount = rowsExamined - validated.length;
-      const servableTotal = Math.max(total - (cursorOmittedSoFar + omittedCount), items.length);
+      const { servableTotal, totalPages } = boundedServableInventoryTotal({
+        total,
+        totalIsCapped: totalIsCapped === true,
+        startOffset,
+        rowsExamined,
+        exhausted,
+        omittedFromScan: cursorOmittedSoFar + omittedCount,
+        itemsLength: items.length,
+        page: pagination.page,
+        pageSize: pagination.pageSize,
+      });
 
       const result = {
         items,
@@ -358,7 +410,7 @@ export function registerInventoryRoutes(app: FastifyInstance, deps: InventoryDep
         totalIsCapped: totalIsCapped === true,
         page: pagination.page,
         pageSize: pagination.pageSize,
-        totalPages: Math.ceil(servableTotal / pagination.pageSize),
+        totalPages,
         ...(ignoredFilters.length > 0 ? { ignoredFilters } : {}),
       };
 

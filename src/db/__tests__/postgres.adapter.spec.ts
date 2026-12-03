@@ -1429,6 +1429,72 @@ describe('PostgresAdapter list count (#17420)', () => {
     },
   );
 
+  const springForwardResource = {
+    table: 'Car',
+    idColumn: 'id',
+    updatedAtColumn: 'updatedAt',
+    fields: { title: 'title', price: 'price' },
+  } satisfies InventoryResourceConfig;
+
+  it('publishes a spring-forward zone-less clock as the original UTC clock (#40823)', () => {
+    withProcessTimeZone('America/New_York', () => {
+      expect(parseZoneLessTimestampAsUtc('infinity')).toBe(Number.POSITIVE_INFINITY);
+      expect(parseZoneLessTimestampAsUtc('-infinity')).toBe(Number.NEGATIVE_INFINITY);
+      expect(parseZoneLessTimestampAsUtc('2026-03-08 02:30:00')).toEqual(
+        new Date('2026-03-08T02:30:00.000Z'),
+      );
+      expect(parseZoneLessTimestampAsUtc('2026-03-08 03:15:00')).toEqual(
+        new Date('2026-03-08T03:15:00.000Z'),
+      );
+      const item = mapRowToInventoryItem(
+        {
+          id: '1',
+          title: 'Gap',
+          price: 10,
+          updatedAt: parseZoneLessTimestampAsUtc('2026-03-08 02:30:00'),
+        },
+        springForwardResource,
+        new Map(),
+      );
+      expect(item.updatedAt).toBe('2026-03-08T02:30:00.000Z');
+      expect(item.updatedAt).not.toBe('2026-03-08T03:30:00.000Z');
+    });
+  });
+
+  it('returns a later zone-less row after a spring-forward checkpoint (#40823)', () => {
+    withProcessTimeZone('America/New_York', () => {
+      const rows = [
+        { id: '1', title: 'Gap', price: 10, clock: '2026-03-08 02:30:00' },
+        { id: '2', title: 'After gap', price: 10, clock: '2026-03-08 03:15:00' },
+        { id: '3', title: 'Later', price: 10, clock: '2026-03-08 03:20:00' },
+      ].map((row) => ({
+        ...row,
+        updatedAt: parseZoneLessTimestampAsUtc(row.clock),
+      }));
+      const published = rows.map((row) =>
+        mapRowToInventoryItem(row, springForwardResource, new Map()),
+      );
+      expect(published.map((item) => item.updatedAt)).toEqual([
+        '2026-03-08T02:30:00.000Z',
+        '2026-03-08T03:15:00.000Z',
+        '2026-03-08T03:20:00.000Z',
+      ]);
+      const latestBeforeInsert = published
+        .filter((item) => item.externalId !== '3')
+        .map((item) => item.updatedAt)
+        .sort()
+        .at(-1);
+      expect(latestBeforeInsert).toBe('2026-03-08T03:15:00.000Z');
+      expect(latestBeforeInsert).not.toBe('2026-03-08T03:30:00.000Z');
+      const cutoffMs = Date.parse(latestBeforeInsert ?? '');
+      expect(
+        rows
+          .filter((row) => row.updatedAt instanceof Date && row.updatedAt.getTime() >= cutoffMs)
+          .map((row) => row.id),
+      ).toEqual(['2', '3']);
+    });
+  });
+
   it("keeps an exact-midnight updatedSince bound so that day's DATE listing is included (#38180)", async () => {
     const { conditions } = buildQuery(
       { updatedSince: '2026-10-03T00:00:00Z' },

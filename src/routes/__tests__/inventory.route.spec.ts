@@ -999,6 +999,74 @@ describe('inventory routes', () => {
     await app.close();
   });
 
+  it('GET /inventory keeps a capped backfill from advertising fewer pages than it just served (page 48–50)', async () => {
+    // 1,200 rows, ID desc, NULL prices on 161–240. Page 48 is a full valid
+    // window under the 1,000-row COUNT cap; page 49 backfills and must still
+    // advertise page 50 (140–121) rather than snapping totalPages below 49.
+    const totalRawRows = 1200;
+    const pageSize = 20;
+    const rawRows = Array.from({ length: totalRawRows }, (_, i) => {
+      const id = totalRawRows - i;
+      return id >= 161 && id <= 240
+        ? { id: String(id), name: 'Bad Row', price: null, updatedAt: '2026-01-01T00:00:00Z' }
+        : {
+            id: String(id),
+            name: `Good Row ${id}`,
+            price: 9.99,
+            updatedAt: '2026-01-01T00:00:00Z',
+          };
+    });
+    const query = vi.fn().mockImplementation((_table, _conditions, pagination) => {
+      const offset = pagination.rawOffset ?? (pagination.page - 1) * pagination.pageSize;
+      const countLimit = Math.max(1000, offset + pagination.pageSize + 1);
+      const counted = Math.min(totalRawRows, countLimit);
+      return Promise.resolve({
+        rows: rawRows.slice(offset, offset + pagination.pageSize),
+        total: pagination.skipCount ? 0 : counted,
+        totalIsCapped: pagination.skipCount ? false : counted >= countLimit,
+      });
+    });
+    const app = Fastify();
+    registerInventoryRoutes(app, {
+      dbAdapter: createMockDbAdapter({ query }),
+      resourceConfig: testConfig,
+    });
+    const ids = (body: { items: { externalId: string }[] }) =>
+      body.items.map((item) => item.externalId);
+    const desc = (from: number, to: number) =>
+      Array.from({ length: from - to + 1 }, (_, i) => String(from - i));
+    const getPage = (page: number) =>
+      app.inject({ method: 'GET', url: `/inventory?page=${page}&pageSize=${pageSize}` });
+
+    const body48 = (await getPage(48)).json() as {
+      items: { externalId: string }[];
+      totalPages: number;
+      totalIsCapped: boolean;
+    };
+    expect(ids(body48)).toEqual(desc(260, 241));
+    expect(body48.totalPages).toBe(50);
+    expect(body48.totalIsCapped).toBe(true);
+
+    const body49 = (await getPage(49)).json() as {
+      items: { externalId: string }[];
+      totalPages: number;
+      totalIsCapped: boolean;
+    };
+    expect(ids(body49)).toEqual(desc(160, 141));
+    expect(body49.items).toHaveLength(pageSize);
+    expect(body49.totalIsCapped).toBe(true);
+    expect(body49.totalPages).toBeGreaterThanOrEqual(50);
+
+    const body50 = (await getPage(50)).json() as {
+      items: { externalId: string }[];
+      totalPages: number;
+    };
+    expect(ids(body50)).toEqual(desc(140, 121));
+    expect(body50.items).toHaveLength(pageSize);
+    expect(body50.totalPages).toBeGreaterThanOrEqual(50);
+    await app.close();
+  });
+
   it('GET /inventory does not serve an empty page mid-result-set when a withheld run exceeds the backfill budget (#28743)', async () => {
     // 50 listings, newest-first. Raw offsets 5-29 (25 rows, ids 45-21) fail
     // the wire contract — a run bigger than the (MAX_BACKFILL_FETCHES + 1) *

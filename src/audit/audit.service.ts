@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync } from 'node:fs';
 import {
   appendFile,
   open,
@@ -150,7 +150,12 @@ export class AuditService {
     this.writeQueue = this.writeQueue
       .then(async () => {
         await this.rotateIfNeeded();
-        const line = JSON.stringify(entry) + '\n';
+        // Restored or interrupted logs can omit the trailing newline. The
+        // reader parses one JSON value per line, so joining the next record
+        // onto that last line drops both entries from /audit-log while
+        // diagnostics still report a successful append.
+        const prefix = activeFileNeedsRecordSeparator(this.config.filePath) ? '\n' : '';
+        const line = prefix + JSON.stringify(entry) + '\n';
         await appendFile(this.config.filePath, line, 'utf-8');
         this.lastSuccessfulAppendAt = new Date().toISOString();
         this.writeError = undefined;
@@ -412,12 +417,16 @@ export class AuditService {
       await this.pruneActiveFile(now, maxAgeMs);
       const files = await readdir(dir);
       for (const file of files) {
-        // Match both rotated generations (`<base>.<n>`) and orphaned
-        // retention temp files (`.<base>.retention-<pid>-<ts>`) left behind
-        // by a prune that failed between writing and renaming — otherwise
-        // the leading dot means they never match `<base>.` and accumulate
-        // forever inside the mounted logs volume (#28746).
-        const isRotatedFile = file.startsWith(`${base}.`) && file !== base;
+        // Match only connector-generated numbered generations (`<base>.<n>`)
+        // and orphaned retention temps (`.<base>.retention-<pid>-<ts>`). A
+        // broad `<base>.` prefix also matches operator copies such as
+        // `<base>.backup` and would unlink them once mtime is past the
+        // cutoff (#40821). Numbered matching matches the continuation
+        // reader; orphan temps still need their own prefix because the
+        // leading dot means they never match `<base>.` (#28746).
+        const generation = Number(file.slice(base.length + 1));
+        const isRotatedFile =
+          file.startsWith(`${base}.`) && Number.isSafeInteger(generation) && generation > 0;
         const isOrphanedRetentionTemp = file.startsWith(`.${base}.retention-`);
         if (isRotatedFile || isOrphanedRetentionTemp) {
           const filePath = join(dir, file);
@@ -485,6 +494,25 @@ export class AuditService {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function activeFileNeedsRecordSeparator(filePath: string): boolean {
+  let fd: number;
+  try {
+    fd = openSync(filePath, 'r');
+  } catch (error) {
+    if (isMissingFileError(error)) return false;
+    throw error;
+  }
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile() || stats.size === 0) return false;
+    const lastByte = Buffer.alloc(1);
+    const bytesRead = readSync(fd, lastByte, 0, 1, stats.size - 1);
+    return bytesRead === 1 && lastByte[0] !== 0x0a;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function isMissingFileError(error: unknown): boolean {

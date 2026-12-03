@@ -29,25 +29,15 @@ const parseTimestampInProcessTimeZone = pg.types.getTypeParser(
 /**
  * PostgreSQL `timestamp without time zone` stores a clock, not an instant.
  * The pinned `pg` parser reads that clock in the Node process time zone, so
- * `Date#toISOString` (the published `updatedAt`) shifts with the host TZ.
- * Re-read the clock as UTC so the wire value matches the cutoff (#40408).
+ * `Date#toISOString` (the published `updatedAt`) shifts with the host TZ, and
+ * a DST-gap wall time (e.g. 2026-03-08 02:30 in America/New_York) is rewritten
+ * to 03:30 before any UTC rebuild. Force the original clock through the UTC
+ * path so the wire value matches the cutoff (#40408, #40823). Special values
+ * (`infinity` / `-infinity`) have no clock and pass through unchanged.
+ * Native `timestamptz` keeps the default parser (OID 1184).
  */
 export function parseZoneLessTimestampAsUtc(value: string): unknown {
-  const parsed = parseTimestampInProcessTimeZone(value);
-  if (!(parsed instanceof Date) || Number.isNaN(parsed.getTime())) {
-    return parsed;
-  }
-  return new Date(
-    Date.UTC(
-      parsed.getFullYear(),
-      parsed.getMonth(),
-      parsed.getDate(),
-      parsed.getHours(),
-      parsed.getMinutes(),
-      parsed.getSeconds(),
-      parsed.getMilliseconds(),
-    ),
-  );
+  return parseTimestampInProcessTimeZone(value.replace(/(\d{2}:\d{2}:\d{2}(?:\.\d+)?)/, '$1+00'));
 }
 
 pg.types.setTypeParser(pg.types.builtins.TIMESTAMP, parseZoneLessTimestampAsUtc);

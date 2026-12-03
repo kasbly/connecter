@@ -91,6 +91,56 @@ describe('AuditService', () => {
     expect(JSON.parse(lines[0]!)).toHaveProperty('path', '/inventory');
   });
 
+  it('keeps a restored complete last record readable when it lacks a trailing newline', async () => {
+    const svc = new AuditService({
+      enabled: true,
+      filePath: TEST_FILE,
+      maxFileSizeMB: 50,
+      maxFiles: 10,
+      retentionDays: 90,
+    });
+    const restored = makeEntry({ path: '/inventory/restored' });
+    writeFileSync(TEST_FILE, JSON.stringify(restored), 'utf8');
+
+    svc.log(makeEntry({ path: '/inventory/first' }));
+    svc.log(makeEntry({ path: '/inventory/second' }));
+    await svc.flush();
+
+    const result = await svc.query({ page: 1, pageSize: 10 });
+    expect(result.entries.map((entry) => entry.path)).toEqual([
+      '/inventory/second',
+      '/inventory/first',
+      '/inventory/restored',
+    ]);
+    expect(svc.getHealth()).toMatchObject({ enabled: true, ok: true });
+  });
+
+  it('preserves the first append after a partial last record', async () => {
+    const svc = new AuditService({
+      enabled: true,
+      filePath: TEST_FILE,
+      maxFileSizeMB: 50,
+      maxFiles: 10,
+      retentionDays: 90,
+    });
+    writeFileSync(
+      TEST_FILE,
+      '{"ts":"2026-01-01T00:00:00.000Z","path":"/inventory/partial"',
+      'utf8',
+    );
+
+    svc.log(makeEntry({ path: '/inventory/first' }));
+    svc.log(makeEntry({ path: '/inventory/second' }));
+    await svc.flush();
+
+    const result = await svc.query({ page: 1, pageSize: 10 });
+    expect(result.entries.map((entry) => entry.path)).toEqual([
+      '/inventory/second',
+      '/inventory/first',
+    ]);
+    expect(svc.getHealth()).toMatchObject({ enabled: true, ok: true });
+  });
+
   it('does not write when disabled', () => {
     const svc = new AuditService({
       enabled: false,
@@ -225,6 +275,36 @@ describe('AuditService', () => {
     await svc.flush();
 
     expect(existsSync(expiredFile)).toBe(false);
+  });
+
+  it('prunes expired numbered generations and orphaned retention temps but not operator backups', async () => {
+    const svc = new AuditService({
+      enabled: true,
+      filePath: TEST_FILE,
+      maxFileSizeMB: 50,
+      maxFiles: 10,
+      retentionDays: 2,
+    });
+    const numberedGeneration = `${TEST_FILE}.1`;
+    const orphanedRetentionTemp = join(TEST_DIR, '.test-audit.log.retention-1-1');
+    const operatorBackup = `${TEST_FILE}.backup`;
+    writeFileSync(TEST_FILE, '', 'utf8');
+    writeFileSync(numberedGeneration, 'expired numbered generation\n', 'utf8');
+    writeFileSync(orphanedRetentionTemp, 'expired orphaned retention temp\n', 'utf8');
+    writeFileSync(operatorBackup, 'operator independent backup\n', 'utf8');
+    const expiredAt = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    utimesSync(numberedGeneration, expiredAt, expiredAt);
+    utimesSync(orphanedRetentionTemp, expiredAt, expiredAt);
+    utimesSync(operatorBackup, expiredAt, expiredAt);
+
+    svc.log(makeEntry());
+    await svc.flush();
+
+    expect(existsSync(numberedGeneration)).toBe(false);
+    expect(existsSync(orphanedRetentionTemp)).toBe(false);
+    expect(existsSync(operatorBackup)).toBe(true);
+    expect(readFileSync(operatorBackup, 'utf8')).toBe('operator independent backup\n');
+    expect(svc.getHealth()).toMatchObject({ enabled: true, ok: true });
   });
 
   it('prunes expired entries from the active log without requiring a size-triggered rotation', async () => {
