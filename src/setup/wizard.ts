@@ -1023,7 +1023,9 @@ async function collectConfiguredRelation(options: {
         relTable.columns.find((column) => column.name === suggestion.foreignKeyColumn),
         parentColumns.find((column) => column.name === suggestion.toColumn),
       );
-      relation['searchable'] = joinTypesComparable;
+      // Keep an explicit saved opt-out on a compatible rerun. New relations
+      // and incompatible joins still follow the join-type check (#41008).
+      relation['searchable'] = joinTypesComparable && existingRelation?.searchable !== false;
       if (!joinTypesComparable) {
         // Search compares the join columns directly (42883 otherwise, #36279).
         console.log(

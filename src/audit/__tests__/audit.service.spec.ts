@@ -28,6 +28,14 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   return { ...actual, open: vi.fn(actual.open), rename: vi.fn(actual.rename) };
 });
 
+// Same permission-mock reason as `rename`: CI often runs as root, so a
+// chmod'd parent is still writable. Wrap `mkdirSync` so a missing audit
+// directory under an unwritable parent can be simulated without uid tricks.
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, mkdirSync: vi.fn(actual.mkdirSync) };
+});
+
 const TEST_DIR = join(process.cwd(), '.test-audit-logs');
 const TEST_FILE = join(TEST_DIR, 'test-audit.log');
 
@@ -68,6 +76,42 @@ describe('AuditService', () => {
       retentionDays: 90,
     });
     expect(existsSync(TEST_DIR)).toBe(true);
+  });
+
+  it('records a constructor mkdir failure in audit health and retries on the next append', async () => {
+    const logger = { warn: vi.fn() };
+    vi.mocked(mkdirSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error('EACCES: permission denied, mkdir'), { code: 'EACCES' });
+    });
+
+    const svc = new AuditService(
+      {
+        enabled: true,
+        filePath: TEST_FILE,
+        maxFileSizeMB: 50,
+        maxFiles: 10,
+        retentionDays: 90,
+      },
+      logger,
+    );
+
+    expect(existsSync(TEST_DIR)).toBe(false);
+    expect(svc.getHealth()).toMatchObject({
+      enabled: true,
+      ok: false,
+      error: expect.stringContaining('EACCES'),
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ err: expect.any(Error), filePath: TEST_FILE }),
+      'Failed to create audit log directory',
+    );
+
+    svc.log(makeEntry());
+    await svc.flush();
+
+    expect(existsSync(TEST_FILE)).toBe(true);
+    expect(svc.getHealth()).toMatchObject({ enabled: true, ok: true });
+    expect(svc.getHealth().lastSuccessfulAppendAt).toEqual(expect.any(String));
   });
 
   it('writes queued NDJSON entries to file in order', async () => {

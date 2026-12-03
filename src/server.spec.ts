@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -7,6 +7,14 @@ import type { AuditEntry } from './audit/audit.service.js';
 import { connectorConfigSchema } from './config/config.schema.js';
 import type { DatabaseAdapter } from './db/adapter.interface.js';
 import { buildApp } from './server.js';
+
+// CI runners often execute as root, where chmod'd directories stay writable.
+// Wrap mkdirSync so startup can observe an EACCES from a missing audit dir
+// without depending on the test user's UID.
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, mkdirSync: vi.fn(actual.mkdirSync) };
+});
 
 describe('buildApp database timeout handling', () => {
   it('limits audit-log requests without limiting inventory requests', async () => {
@@ -556,6 +564,119 @@ describe('health and diagnostics auth boundary', () => {
       });
     } finally {
       await app.close();
+    }
+  });
+});
+
+describe('unwritable audit directory at startup', () => {
+  function buildConfig(auditFile: string) {
+    return connectorConfigSchema.parse({
+      version: 1,
+      auth: { apiKeys: [{ key: 'test-key', label: 'test' }] },
+      database: {
+        type: 'postgres',
+        host: 'database.internal',
+        database: 'inventory',
+        user: 'connector',
+        password: 'password',
+      },
+      resources: {
+        inventory: {
+          table: 'cars',
+          idColumn: 'id',
+          fields: { externalId: 'id', title: 'title', price: 'price', currency: "'SAR'" },
+        },
+      },
+      audit: { enabled: true, filePath: auditFile, maxFileSizeMB: 50, retentionDays: 90 },
+    });
+  }
+
+  function buildHealthyAdapter(): DatabaseAdapter {
+    return {
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      query: vi.fn().mockResolvedValue({ rows: [], total: 0, totalIsCapped: false }),
+      queryById: vi.fn(),
+      queryRelation: vi.fn(),
+      probeSearchableColumns: vi.fn(),
+      healthCheck: vi.fn().mockResolvedValue(true),
+      introspect: vi.fn(),
+    };
+  }
+
+  it('serves degraded diagnostics and inventory, then recovers after the directory becomes writable', async () => {
+    const auditDir = join(tmpdir(), `kasbly-connector-audit-unwritable-${Date.now()}`);
+    const auditFile = join(auditDir, 'nested', 'audit.log');
+    const denyMkdir = (): never => {
+      throw Object.assign(new Error('EACCES: permission denied, mkdir'), { code: 'EACCES' });
+    };
+    // Fail constructor, the first /diagnostics append, and the first
+    // /inventory append. Later appends use the real mkdirSync so a repaired
+    // parent can restore auditing without reconstructing the app.
+    vi.mocked(mkdirSync)
+      .mockImplementationOnce(denyMkdir)
+      .mockImplementationOnce(denyMkdir)
+      .mockImplementationOnce(denyMkdir);
+
+    const app = await buildApp({
+      config: buildConfig(auditFile),
+      dbAdapter: buildHealthyAdapter(),
+    });
+    try {
+      expect(existsSync(auditDir)).toBe(false);
+
+      const healthResponse = await app.inject({ method: 'GET', url: '/health' });
+      expect(healthResponse.statusCode).toBe(503);
+      expect(healthResponse.json()).toMatchObject({ status: 'degraded', audit: 'degraded' });
+      expect(healthResponse.json()).not.toHaveProperty('auditError');
+
+      const diagnosticsResponse = await app.inject({
+        method: 'GET',
+        url: '/diagnostics',
+        headers: { 'x-api-key': 'test-key' },
+      });
+      expect(diagnosticsResponse.statusCode).toBe(503);
+      expect(diagnosticsResponse.json()).toMatchObject({
+        status: 'degraded',
+        audit: 'degraded',
+        auditError: expect.stringContaining('EACCES'),
+      });
+
+      const inventoryResponse = await app.inject({
+        method: 'GET',
+        url: '/inventory',
+        headers: { 'x-api-key': 'test-key' },
+      });
+      expect(inventoryResponse.statusCode).toBe(200);
+      expect(existsSync(auditDir)).toBe(false);
+
+      const recoveredInventory = await app.inject({
+        method: 'GET',
+        url: '/inventory',
+        headers: { 'x-api-key': 'test-key' },
+      });
+      expect(recoveredInventory.statusCode).toBe(200);
+
+      // /audit-log waits on the write queue so the successful mkdir retry
+      // from the second inventory append has finished.
+      const auditLogResponse = await app.inject({
+        method: 'GET',
+        url: '/audit-log',
+        headers: { 'x-api-key': 'test-key' },
+      });
+      expect(auditLogResponse.statusCode).toBe(200);
+
+      const recoveredDiagnostics = await app.inject({
+        method: 'GET',
+        url: '/diagnostics',
+        headers: { 'x-api-key': 'test-key' },
+      });
+      expect(recoveredDiagnostics.statusCode).toBe(200);
+      expect(recoveredDiagnostics.json()).toMatchObject({ status: 'ok', audit: 'ok' });
+      expect(existsSync(auditFile)).toBe(true);
+    } finally {
+      await app.close();
+      await rm(auditDir, { recursive: true, force: true });
     }
   });
 });

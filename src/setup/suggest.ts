@@ -571,8 +571,11 @@ function skipQuoted(text: string, start: number): number {
  * Split a hand-written `baseFilter` into its top-level `AND` clauses, ignoring
  * `AND` inside quotes, parentheses, `BETWEEN x AND y` and `CASE ... END`.
  * Returns null when the text cannot be split with certainty (unbalanced
- * quotes or parentheses, comments, dollar quoting, escape strings), so the
- * caller keeps or asks about the whole string instead of mangling it.
+ * quotes or parentheses, comments, dollar quoting, escape strings, or an
+ * unparenthesized top-level `OR` mixed with `AND`), so the caller keeps or
+ * asks about the whole string instead of mangling it. PostgreSQL binds `AND`
+ * tighter than `OR`, so splitting `a OR b AND c` and rejoining with `AND`
+ * would regroup it as `(a OR b) AND (c)`.
  */
 export function splitTopLevelAndClauses(filter: string): string[] | null {
   const clauses: string[] = [];
@@ -580,6 +583,7 @@ export function splitTopLevelAndClauses(filter: string): string[] | null {
   let start = 0;
   let pendingBetween = 0;
   let caseDepth = 0;
+  let sawTopLevelOr = false;
   let index = 0;
   while (index < filter.length) {
     const char = filter[index]!;
@@ -614,6 +618,8 @@ export function splitTopLevelAndClauses(filter: string): string[] | null {
         caseDepth += 1;
       } else if (keyword === 'END' && caseDepth > 0) {
         caseDepth -= 1;
+      } else if (keyword === 'OR' && caseDepth === 0) {
+        sawTopLevelOr = true;
       } else if (keyword === 'AND' && caseDepth === 0) {
         if (pendingBetween > 0) {
           pendingBetween -= 1;
@@ -633,6 +639,9 @@ export function splitTopLevelAndClauses(filter: string): string[] | null {
   const last = filter.slice(start).trim();
   if (last === '') return null;
   clauses.push(last);
+  // An unparenthesized top-level OR mixed with AND cannot be split: wrapping
+  // each AND fragment and rejoining them would change PostgreSQL precedence.
+  if (sawTopLevelOr && clauses.length > 1) return null;
   return clauses;
 }
 

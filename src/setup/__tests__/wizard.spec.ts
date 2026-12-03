@@ -4505,6 +4505,43 @@ describe('runWizard', () => {
       expect(baseFilter).toBe('("store_id" = 42)');
     });
 
+    it('keeps a mixed top-level OR/AND filter intact so both catalog listings still match after a rerun', async () => {
+      // PostgreSQL binds AND tighter than OR, so this matches an ineligible
+      // showroom row and an eligible online row. Splitting at the top-level
+      // AND and wrapping each fragment regroups it as
+      // `(channel = 'showroom' OR channel = 'online') AND (eligible)`, which
+      // hides the showroom listing.
+      const saved = "channel = 'showroom' OR channel = 'online' AND eligible";
+      const catalog = [
+        { id: 'showroom-1', channel: 'showroom', eligible: false },
+        { id: 'online-1', channel: 'online', eligible: true },
+      ];
+      const matchesPostgresAndOr = (row: (typeof catalog)[number], filter: string): boolean => {
+        const showroom = row.channel === 'showroom';
+        const online = row.channel === 'online';
+        if (filter.includes("(channel = 'showroom' OR channel = 'online') AND (eligible)")) {
+          return (showroom || online) && row.eligible;
+        }
+        return showroom || (online && row.eligible);
+      };
+
+      const { baseFilter } = await rerunWithBaseFilter(saved, [
+        { name: 'channel', type: 'text' },
+        { name: 'eligible', type: 'boolean' },
+      ]);
+
+      expect(promptMocks.confirm).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: `Keep your existing custom filter \`${saved}\`?`,
+          default: true,
+        }),
+      );
+      expect(baseFilter).toBe(`(${saved})`);
+      expect(
+        catalog.filter((row) => matchesPostgresAndOr(row, baseFilter!)).map((row) => row.id),
+      ).toEqual(['showroom-1', 'online-1']);
+    });
+
     it('asks before keeping a filter it cannot split safely, defaulting to Yes', async () => {
       const unsplittable = "visibility = 'public' -- hide drafts\n AND store_id = 42";
       const kept = await rerunWithBaseFilter(unsplittable, []);
@@ -4602,6 +4639,27 @@ describe('runWizard', () => {
             message: expect.stringContaining('values on product_images'),
           }),
         );
+      });
+
+      it('keeps searchable false on a compatible flattened relation when accepting defaults', async () => {
+        const features = { ...savedRelations.features!, searchable: false };
+        const related = relatedTables
+          .filter((table) => table.name === 'product_features')
+          .map((table) => ({
+            ...table,
+            columns: table.columns.map((column) =>
+              column.name === 'product_id' ? { ...column, type: 'uuid' } : column,
+            ),
+          }));
+        const { relations } = await rerunWithBaseFilter('', [], undefined, {
+          extraYaml: relationYaml({ features }),
+          relatedTables: related,
+          foreignKeys: [foreignKeys[0]!],
+        });
+        expect(relations?.features).toMatchObject({
+          flatten: 'name',
+          searchable: false,
+        });
       });
 
       it('honors declining a saved relation or its order without dropping the manual relation', async () => {
@@ -4850,9 +4908,20 @@ describe('runWizard', () => {
         'a = 1 AND',
         'AND a = 1',
         'a BETWEEN 1',
+        "channel = 'showroom' OR channel = 'online' AND eligible",
+        'a = 1 AND b = 2 OR c = 3',
       ]) {
         expect(splitTopLevelAndClauses(text)).toBeNull();
       }
+    });
+
+    it('still splits safe top-level conjunctions and parenthesized disjunctions', () => {
+      expect(
+        splitTopLevelAndClauses("(channel = 'showroom' OR channel = 'online') AND eligible"),
+      ).toEqual(["(channel = 'showroom' OR channel = 'online')", 'eligible']);
+      expect(splitTopLevelAndClauses("channel = 'showroom' OR channel = 'online'")).toEqual([
+        "channel = 'showroom' OR channel = 'online'",
+      ]);
     });
 
     it('wraps a clause once and recognises detected clauses regardless of quoting', () => {

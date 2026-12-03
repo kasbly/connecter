@@ -137,9 +137,18 @@ export class AuditService {
     this.config = config;
     this.logger = logger;
     if (config.enabled) {
-      const dir = dirname(config.filePath);
-      if (!existsSync(dir)) {
-        mkdirSync(dir, { recursive: true });
+      try {
+        this.ensureLogDirectory();
+      } catch (error) {
+        // Directory creation must not abort process startup: /diagnostics is
+        // registered after this constructor, and the HTTP listener opens only
+        // after buildApp resolves. Record the failure so operators can see it
+        // on a running connector, then retry on the next append.
+        this.writeError = errorMessage(error);
+        this.logger?.warn(
+          { err: error, filePath: config.filePath },
+          'Failed to create audit log directory',
+        );
       }
     }
   }
@@ -149,6 +158,7 @@ export class AuditService {
 
     this.writeQueue = this.writeQueue
       .then(async () => {
+        this.ensureLogDirectory();
         await this.rotateIfNeeded();
         // Restored or interrupted logs can omit the trailing newline. The
         // reader parses one JSON value per line, so joining the next record
@@ -324,6 +334,13 @@ export class AuditService {
         : null;
 
     return { entries, total, totalIsCapped, continuation };
+  }
+
+  private ensureLogDirectory(): void {
+    const dir = dirname(this.config.filePath);
+    if (!existsSync(dir)) {
+      mkdirSync(dir, { recursive: true });
+    }
   }
 
   private async rotateIfNeeded(): Promise<void> {
