@@ -26,8 +26,8 @@ function parseEpochSample(value: unknown): number | undefined {
 
 /**
  * Units prompt for a numeric last-updated column. A sampled value picks the
- * default (`abs < 1e12` → seconds). With no sample, keep a previous answer, else
- * seconds.
+ * default (`abs < 1e12` → seconds). Zero is the same instant in either unit, so
+ * keep a previous answer. With no sample, keep a previous answer, else seconds.
  */
 export function getUpdatedAtEpochPrompt(
   sample: number | undefined,
@@ -47,7 +47,10 @@ export function getUpdatedAtEpochPrompt(
       { name: 'Seconds (for example, 1710000000)', value: 's' },
       { name: 'Milliseconds (for example, 1710000000000)', value: 'ms' },
     ],
-    default: sampled === undefined ? (existingEpoch ?? 's') : inferUpdatedAtEpoch(sampled),
+    default:
+      sampled === undefined || sampled === 0
+        ? (existingEpoch ?? 's')
+        : inferUpdatedAtEpoch(sampled),
   };
 }
 

@@ -411,6 +411,11 @@ describe('getSearchableColumnDefault', () => {
     expect(getSearchableColumnDefault('title', '"title"', ['"title"'], false)).toBe(true);
   });
 
+  it('treats a saved bare identifier as the same column as its quoted form', () => {
+    expect(getSearchableColumnDefault('title', '"title"', ['title'], false)).toBe(true);
+    expect(getSearchableColumnDefault('title', '"title"', ['TITLE'], false)).toBe(true);
+  });
+
   it('uses the fresh suggestion when there is no existing list', () => {
     expect(getSearchableColumnDefault('notes', '"notes"', undefined, true)).toBe(true);
     expect(getSearchableColumnDefault('notes', '"notes"', undefined, false)).toBe(false);

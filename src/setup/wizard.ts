@@ -53,6 +53,7 @@ import {
   splitTopLevelAndClauses,
   wrapCustomFilterClause,
   getSearchableColumnDefault,
+  postgresIdentifierLookup,
   isAttributeEligibleColumn,
   isListingUrlColumn,
   isPriceColumnName,
@@ -2784,12 +2785,9 @@ function carriedColumnStillApplies(
   columns: ReadonlyArray<{ name: string }>,
 ): boolean {
   if (!sameTable) return false;
-  const isQuoted = /^"(?:[^"]|"")*"$/.test(expression);
-  const isBare = /^[A-Za-z_][A-Za-z0-9_$]*$/.test(expression);
-  if (!isQuoted && !isBare) return true;
-  const name = unquoteIdentifier(expression);
-  // PostgreSQL folds an unquoted identifier to lower case.
-  const lookup = isBare ? name.toLowerCase() : name;
+  const lookup = postgresIdentifierLookup(expression);
+  // SQL expressions that are not a single identifier stay on the same table.
+  if (lookup === null) return true;
   return columns.some((column) => column.name === lookup);
 }
 

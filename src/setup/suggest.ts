@@ -509,12 +509,40 @@ const IDENTIFIER_SEARCHABLE_PATTERNS: RegExp[] = [
   /^upc$/i,
 ];
 
+const QUOTED_POSTGRES_IDENTIFIER = /^"(?:[^"]|"")*"$/;
+const BARE_POSTGRES_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_$]*$/;
+
+export function unquotePostgresIdentifier(value: string): string {
+  return value.match(/^"((?:[^"]|"")*)"$/)?.[1]?.replaceAll('""', '"') ?? value;
+}
+
+/**
+ * Catalog lookup key for a PostgreSQL identifier expression.
+ * A quoted identifier keeps its case; a bare one folds to lowercase.
+ * Returns null for SQL expressions that are not a single identifier.
+ */
+export function postgresIdentifierLookup(expression: string): string | null {
+  const isQuoted = QUOTED_POSTGRES_IDENTIFIER.test(expression);
+  const isBare = BARE_POSTGRES_IDENTIFIER.test(expression);
+  if (!isQuoted && !isBare) return null;
+  const name = unquotePostgresIdentifier(expression);
+  return isBare ? name.toLowerCase() : name;
+}
+
+export function postgresIdentifiersEquivalent(left: string, right: string): boolean {
+  const leftKey = postgresIdentifierLookup(left);
+  const rightKey = postgresIdentifierLookup(right);
+  if (leftKey === null || rightKey === null) return left === right;
+  return leftKey === rightKey;
+}
+
 /**
  * Default for a searchable-column checkbox on a wizard rerun. An explicit empty
  * `searchableColumns` list keeps every column unchecked. A column in a saved list
- * stays checked. Identifier columns (sku, barcode, vin, ...) omitted from an older
- * non-empty list are pre-checked. With no existing list, `freshDefault` applies.
- * `quotedName` is the column as it appears in the config (`"sku"`).
+ * stays checked, matching quoted and bare forms of the same PostgreSQL identifier.
+ * Identifier columns (sku, barcode, vin, ...) omitted from an older non-empty list
+ * are pre-checked. With no existing list, `freshDefault` applies.
+ * `quotedName` is the column as the wizard writes it (`"sku"`).
  */
 export function getSearchableColumnDefault(
   columnName: string,
@@ -524,7 +552,9 @@ export function getSearchableColumnDefault(
 ): boolean {
   if (!existingSearchableColumns) return freshDefault;
   if (existingSearchableColumns.length === 0) return false;
-  if (existingSearchableColumns.includes(quotedName)) return true;
+  if (existingSearchableColumns.some((saved) => postgresIdentifiersEquivalent(saved, quotedName))) {
+    return true;
+  }
   return IDENTIFIER_SEARCHABLE_PATTERNS.some((p) => p.test(columnName));
 }
 
