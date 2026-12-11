@@ -2092,25 +2092,53 @@ export async function runWizard(): Promise<void> {
 
   // Step 6: Security
   console.log('\nStep 6: Security');
-  let currentApiKey: string;
+  let currentApiKey = existingApiKey ?? '';
   let pendingApiKey: string | undefined = existingPendingApiKey;
   let retirePreviousKey = false;
+  let discardedStagedKey = false;
+  // Both keys already on disk: keep the rotation, discard the staged key
+  // (dashboard Discard staged key on the host), or retire after Kasbly switched.
+  // Discarding then falls through so the operator can stage a different key.
+  let promptForApiKey = true;
 
   if (existingApiKey && existingPendingApiKey) {
-    retirePreviousKey = await confirm({
-      message:
-        'Retire the previous API key? Do this only after Kasbly has tested and switched to the staged key.',
-      default: false,
+    const stagedKeyAction = await select({
+      message: 'What should setup do with the staged API key?',
+      choices: [
+        {
+          name: 'Keep both keys — leave the rotation staged',
+          value: 'keep' as const,
+        },
+        {
+          name: 'Discard the staged key — keep the current live key',
+          value: 'discard' as const,
+        },
+        {
+          name: 'Retire the previous API key — only after Kasbly has switched to the staged key',
+          value: 'retire' as const,
+        },
+      ],
+      default: 'keep' as const,
     });
-    currentApiKey = retirePreviousKey ? existingPendingApiKey : existingApiKey;
-    if (retirePreviousKey) {
+    if (stagedKeyAction === 'retire') {
+      retirePreviousKey = true;
+      currentApiKey = existingPendingApiKey;
       pendingApiKey = undefined;
-    } else {
+      promptForApiKey = false;
+    } else if (stagedKeyAction === 'keep') {
+      currentApiKey = existingApiKey;
+      promptForApiKey = false;
       console.log(
         '✓ Rotation remains staged. The connector accepts both current and pending keys.',
       );
+    } else {
+      discardedStagedKey = true;
+      currentApiKey = existingApiKey;
+      pendingApiKey = undefined;
     }
-  } else {
+  }
+
+  if (promptForApiKey) {
     const generateKey = await confirm(
       existingApiKey
         ? {
@@ -2493,12 +2521,15 @@ export async function runWizard(): Promise<void> {
   console.log(`✅ Environment saved to ${envPath}`);
   if (retirePreviousKey) {
     console.log('✓ Retired the previous API key. The connector will accept only the current key.');
+  } else if (discardedStagedKey && !pendingApiKey) {
+    console.log('✓ Discarded the staged API key. The connector will accept only the current key.');
   }
 
   // Reveal secrets only after the probe has accepted the mapping and both
   // files are on disk. Printing a freshly minted key and then aborting left
-  // merchants sharing a secret that was never written (#27936).
-  if (!(existingApiKey && existingPendingApiKey)) {
+  // merchants sharing a secret that was never written (#27936). A discard that
+  // then stages a replacement is a new secret even though both slots existed.
+  if (!(existingApiKey && existingPendingApiKey) || (discardedStagedKey && pendingApiKey)) {
     if (pendingApiKey) {
       // Deliberately reveal only the new secret, never the retained current one.
       console.log(`✓ New staged API key: ${pendingApiKey}`);
@@ -2705,8 +2736,8 @@ const WIZARD_MANAGED_API_KEY_REFS = new Set([
 ]);
 
 /**
- * Keys the wizard does not stage or retire: independently labeled extras such
- * as a reporting credential. Wizard-managed current/pending env keys are
+ * Keys the wizard does not stage, discard, or retire: independently labeled extras
+ * such as a reporting credential. Wizard-managed current/pending env keys are
  * excluded so rotation still owns those two slots.
  */
 export function extraLabeledApiKeys(

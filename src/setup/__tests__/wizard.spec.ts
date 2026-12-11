@@ -8162,6 +8162,9 @@ describe('runWizard', () => {
           return Promise.resolve('id');
         }
         if (message.startsWith('Which reverse proxy')) return Promise.resolve(topology);
+        if (message.startsWith('What should setup do with the staged API key')) {
+          return Promise.resolve('keep');
+        }
         const fieldMatch = /^Which column contains the (\w+)\?$/.exec(message);
         if (fieldMatch && ['title', 'price', 'currency'].includes(fieldMatch[1]!)) {
           return Promise.resolve(fieldMatch[1]);
@@ -8295,6 +8298,7 @@ describe('runWizard', () => {
       ['mapping-only', 'bundled', 'docker compose restart connector'],
       ['stage key', 'bundled', 'docker compose up -d --force-recreate connector'],
       ['retire key', 'bundled', 'docker compose up -d --force-recreate connector'],
+      ['discard key', 'bundled', 'docker compose up -d --force-recreate connector'],
       ['database host', 'bundled', 'docker compose up -d --force-recreate connector'],
       ['database password', 'bundled', 'docker compose up -d --force-recreate connector'],
       ['TLS CA', 'bundled', 'docker compose up -d --force-recreate connector'],
@@ -8314,7 +8318,7 @@ describe('runWizard', () => {
         await runWizard();
         const envPath = join(directory, '.env');
         const configPath = join(directory, 'connector.config.yml');
-        if (change === 'retire key') {
+        if (change === 'retire key' || change === 'discard key') {
           writeFileSync(
             envPath,
             `${readFileSync(envPath, 'utf-8')}CONNECTOR_API_KEY_PENDING=kc_pending\n`,
@@ -8351,9 +8355,19 @@ describe('runWizard', () => {
             return Promise.resolve(change === 'TLS CA');
           if (message.startsWith('Generate and stage'))
             return Promise.resolve(change === 'stage key');
-          if (message.startsWith('Retire the previous'))
-            return Promise.resolve(change === 'retire key');
           return Promise.resolve(true);
+        });
+        const select = promptMocks.select.getMockImplementation()!;
+        promptMocks.select.mockImplementation((prompt) => {
+          if (prompt.message.startsWith('What should setup do with the staged API key')) {
+            return Promise.resolve(
+              change === 'retire key' ? 'retire' : change === 'discard key' ? 'discard' : 'keep',
+            );
+          }
+          if (change === 'TLS CA' && prompt.message.startsWith('TLS certificate verification')) {
+            return Promise.resolve('custom-ca');
+          }
+          return select(prompt);
         });
         const input = promptMocks.input.getMockImplementation()!;
         promptMocks.input.mockImplementation((prompt) => {
@@ -8369,12 +8383,6 @@ describe('runWizard', () => {
           writeFileSync(
             join(directory, 'ca.pem'),
             '-----BEGIN CERTIFICATE-----\nmerchant-ca\n-----END CERTIFICATE-----',
-          );
-          const select = promptMocks.select.getMockImplementation()!;
-          promptMocks.select.mockImplementation((prompt) =>
-            prompt.message.startsWith('TLS certificate verification')
-              ? Promise.resolve('custom-ca')
-              : select(prompt),
           );
         }
         // Rewrite formatting without changing values; only the mapping changes.
@@ -8413,6 +8421,10 @@ describe('runWizard', () => {
         if (change === 'stage key') expect(env['CONNECTOR_API_KEY_PENDING']).toMatch(/^kc_/);
         if (change === 'retire key') {
           expect(env['CONNECTOR_API_KEY']).toBe('kc_pending');
+          expect(env['CONNECTOR_API_KEY_PENDING']).toBeUndefined();
+        }
+        if (change === 'discard key') {
+          expect(env['CONNECTOR_API_KEY']).toBe(originalEnv['CONNECTOR_API_KEY']);
           expect(env['CONNECTOR_API_KEY_PENDING']).toBeUndefined();
         }
         if (change === 'database host')
@@ -8455,6 +8467,13 @@ describe('runWizard', () => {
           { key: '${REPORTING_API_KEY}', label: 'reporting' },
         ],
       },
+      {
+        change: 'discard key' as const,
+        expected: [
+          { key: '${CONNECTOR_API_KEY}', label: 'kasbly-current' },
+          { key: '${REPORTING_API_KEY}', label: 'reporting' },
+        ],
+      },
     ])(
       'keeps a separately labeled reporting key across a $change rerun (#38640)',
       async ({ change, expected }) => {
@@ -8477,17 +8496,29 @@ describe('runWizard', () => {
           writeFileSync(
             envPath,
             `${readFileSync(envPath, 'utf-8')}REPORTING_API_KEY=kc_reporting\n${
-              change === 'retire key' ? 'CONNECTOR_API_KEY_PENDING=kc_pending\n' : ''
+              change === 'retire key' || change === 'discard key'
+                ? 'CONNECTOR_API_KEY_PENDING=kc_pending\n'
+                : ''
             }`,
           );
 
           mockMinimalRunPrompts('none');
+          const select = promptMocks.select.getMockImplementation()!;
+          promptMocks.select.mockImplementation((prompt) =>
+            prompt.message.startsWith('What should setup do with the staged API key')
+              ? Promise.resolve(
+                  change === 'retire key'
+                    ? 'retire'
+                    : change === 'discard key'
+                      ? 'discard'
+                      : 'keep',
+                )
+              : select(prompt),
+          );
           promptMocks.confirm.mockImplementation(({ message }: { message: string }) => {
             if (message.startsWith('Does this database require TLS')) return Promise.resolve(false);
             if (message.startsWith('Generate and stage'))
               return Promise.resolve(change === 'stage key');
-            if (message.startsWith('Retire the previous'))
-              return Promise.resolve(change === 'retire key');
             return Promise.resolve(true);
           });
           if (change === 'mapping-only') {
@@ -8513,6 +8544,103 @@ describe('runWizard', () => {
       },
     );
 
+    it('discards a staged key then stages a replacement, keeping extra labeled keys', async () => {
+      const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
+      const previousDirectory = process.cwd();
+      const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      vi.clearAllMocks();
+      mockMinimalRunPrompts('bundled');
+
+      try {
+        process.chdir(directory);
+        await runWizard();
+        const envPath = join(directory, '.env');
+        const configPath = join(directory, 'connector.config.yml');
+        const liveKey = parse(readFileSync(envPath, 'utf-8'))['CONNECTOR_API_KEY']!;
+        const generated = yaml.load(readFileSync(configPath, 'utf-8')) as {
+          auth: { apiKeys: Array<{ key: string; label: string }> };
+        };
+        generated.auth.apiKeys.push({ key: '${REPORTING_API_KEY}', label: 'reporting' });
+        writeFileSync(configPath, yaml.dump(generated, { lineWidth: 120, quoteStyle: 'double' }));
+        writeFileSync(
+          envPath,
+          `${readFileSync(envPath, 'utf-8')}REPORTING_API_KEY=kc_reporting\nCONNECTOR_API_KEY_PENDING=kc_pending\n`,
+        );
+
+        mockMinimalRunPrompts('bundled');
+        const select = promptMocks.select.getMockImplementation()!;
+        promptMocks.select.mockImplementation((prompt) =>
+          prompt.message.startsWith('What should setup do with the staged API key')
+            ? Promise.resolve('discard')
+            : select(prompt),
+        );
+        promptMocks.confirm.mockImplementation(({ message }: { message: string }) => {
+          if (message.startsWith('Does this database require TLS')) return Promise.resolve(false);
+          if (message.startsWith('Generate and stage')) return Promise.resolve(false);
+          return Promise.resolve(true);
+        });
+        consoleLog.mockClear();
+        await runWizard();
+
+        const discardedEnv = parse(readFileSync(envPath, 'utf-8'));
+        expect(discardedEnv['CONNECTOR_API_KEY']).toBe(liveKey);
+        expect(discardedEnv['CONNECTOR_API_KEY_PENDING']).toBeUndefined();
+        expect(discardedEnv['REPORTING_API_KEY']).toBe('kc_reporting');
+        expect(
+          (
+            yaml.load(readFileSync(configPath, 'utf-8')) as {
+              auth: { apiKeys: Array<{ key: string; label: string }> };
+            }
+          ).auth.apiKeys,
+        ).toEqual([
+          { key: '${CONNECTOR_API_KEY}', label: 'kasbly-current' },
+          { key: '${REPORTING_API_KEY}', label: 'reporting' },
+        ]);
+        expect(consoleLog).toHaveBeenCalledWith(
+          expect.stringContaining('Discarded the staged API key'),
+        );
+        expect(consoleLog).toHaveBeenCalledWith(
+          expect.stringContaining('docker compose up -d --force-recreate connector'),
+        );
+
+        mockMinimalRunPrompts('bundled');
+        promptMocks.confirm.mockImplementation(({ message }: { message: string }) => {
+          if (message.startsWith('Does this database require TLS')) return Promise.resolve(false);
+          if (message.startsWith('Generate and stage')) return Promise.resolve(true);
+          return Promise.resolve(true);
+        });
+        consoleLog.mockClear();
+        await runWizard();
+
+        const stagedEnv = parse(readFileSync(envPath, 'utf-8'));
+        expect(stagedEnv['CONNECTOR_API_KEY']).toBe(liveKey);
+        expect(stagedEnv['CONNECTOR_API_KEY_PENDING']).toMatch(/^kc_/);
+        expect(stagedEnv['CONNECTOR_API_KEY_PENDING']).not.toBe('kc_pending');
+        expect(
+          (
+            yaml.load(readFileSync(configPath, 'utf-8')) as {
+              auth: { apiKeys: Array<{ key: string; label: string }> };
+            }
+          ).auth.apiKeys,
+        ).toEqual([
+          { key: '${CONNECTOR_API_KEY}', label: 'kasbly-current' },
+          { key: '${CONNECTOR_API_KEY_PENDING}', label: 'kasbly-pending' },
+          { key: '${REPORTING_API_KEY}', label: 'reporting' },
+        ]);
+        expect(
+          findMatchingKey('kc_reporting', loadExistingSetupConfig(configPath, envPath).auth.apiKeys)
+            ?.label,
+        ).toBe('reporting');
+        expect(consoleLog).toHaveBeenCalledWith(
+          expect.stringMatching(/^✓ New staged API key: kc_/),
+        );
+      } finally {
+        consoleLog.mockRestore();
+        process.chdir(previousDirectory);
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+
     /** First run, then `editEnv` rewrites `.env` and a rerun chooses to retire the old key. */
     async function retireOverEnv(
       editEnv: (env: string) => string,
@@ -8537,6 +8665,12 @@ describe('runWizard', () => {
         writeFileSync(envPath, edited);
         consoleLog.mockClear();
         mockMinimalRunPrompts('none');
+        const select = promptMocks.select.getMockImplementation()!;
+        promptMocks.select.mockImplementation((prompt) =>
+          prompt.message.startsWith('What should setup do with the staged API key')
+            ? Promise.resolve('retire')
+            : select(prompt),
+        );
         await verify({ rerun: runWizard(), directory, edited, consoleLog });
       } finally {
         consoleLog.mockRestore();
