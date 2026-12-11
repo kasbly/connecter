@@ -1943,8 +1943,44 @@ describe('runWizard', () => {
       firstRunUnchecked: false,
       initialEmptyFilter: undefined,
     },
+    {
+      scenario: 'gallery plus untyped photos without thumbnails',
+      answers: [['gallery', '\0no-image-type']],
+      expectedFilter: `"type" = 'gallery' OR "type" IS NULL`,
+      firstRunUnchecked: false,
+      sampleNull: true,
+    },
+    {
+      scenario: 'accepting the defaults on a rerun after selecting gallery and untyped photos',
+      answers: [['gallery', '\0no-image-type'], 'defaults'],
+      expectedFilter: `"type" = 'gallery' OR "type" IS NULL`,
+      firstRunUnchecked: false,
+      sampleNull: true,
+    },
+    {
+      scenario: 'untyped photos only',
+      answers: [['\0no-image-type']],
+      expectedFilter: `"type" IS NULL`,
+      firstRunUnchecked: false,
+      sampleNull: true,
+    },
+    {
+      scenario: 'empty selection still defers when the sample includes SQL NULL',
+      answers: [[]],
+      expectedFilter: 'FALSE',
+      firstRunUnchecked: false,
+      sampleNull: true,
+    },
+    {
+      scenario: 'explicitly including every type when the sample includes SQL NULL',
+      answers: [['\0all-image-types']],
+      expectedFilter: undefined,
+      firstRunUnchecked: false,
+      sampleNull: true,
+    },
   ])('saves $scenario in image relations', async (testCase) => {
     const { answers, expectedFilter, firstRunUnchecked } = testCase;
+    const sampleNull = 'sampleNull' in testCase && testCase.sampleNull === true;
     const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
     const previousDirectory = process.cwd();
     const importedImageTypes = firstRunUnchecked
@@ -1952,12 +1988,16 @@ describe('runWizard', () => {
       : ["Men's", 'featured', 'gallery', 'icon', 'invoice', 'thumbnail'];
     let distinctImageTypes = 'initialEmptyFilter' in testCase ? [] : importedImageTypes;
     let includedTypes: string[] | 'defaults' = answers[0] as string[];
+    const sampledTypeRows = () => [
+      ...distinctImageTypes.map((value) => ({ value })),
+      ...(sampleNull ? [{ value: null }] : []),
+    ];
     const db = Object.assign(vi.fn(), {
       destroy: vi.fn().mockResolvedValue(undefined),
       withSchema: vi.fn(() => ({
         table: vi.fn(() => ({ first: vi.fn().mockResolvedValue(null) })),
       })),
-      raw: vi.fn(() => Promise.resolve({ rows: distinctImageTypes.map((value) => ({ value })) })),
+      raw: vi.fn(() => Promise.resolve({ rows: sampledTypeRows() })),
     });
 
     promptMocks.select.mockImplementation(({ message }: { message: string }) => {
@@ -2050,7 +2090,7 @@ describe('runWizard', () => {
               { name: 'id', type: 'uuid', nullable: false, isPrimaryKey: true },
               { name: 'carId', type: 'uuid', nullable: false, isPrimaryKey: false },
               { name: 'url', type: 'text', nullable: false, isPrimaryKey: false },
-              { name: 'type', type: 'text', nullable: false, isPrimaryKey: false },
+              { name: 'type', type: 'text', nullable: sampleNull, isPrimaryKey: false },
             ],
           },
           {
@@ -2134,6 +2174,17 @@ describe('runWizard', () => {
         value: '\0all-image-types',
         checked: savedEveryType,
       });
+      if (sampleNull) {
+        const savedNoType =
+          answers.length > 1 && (answers.at(-2) as string[]).includes('\0no-image-type');
+        expect(choices).toContainEqual({
+          name: 'No type',
+          value: '\0no-image-type',
+          checked: savedNoType,
+        });
+      } else {
+        expect(choices).not.toContainEqual(expect.objectContaining({ value: '\0no-image-type' }));
+      }
       if (firstRunUnchecked || answers.length > 1) {
         const checkedTypes = choices
           .filter((choice: { checked: boolean }) => choice.checked)
@@ -3517,6 +3568,159 @@ describe('runWizard', () => {
     }
   });
 
+  it('lets a fresh setup pick a photo table from another readable schema and writes that schema on the relation', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
+    const previousDirectory = process.cwd();
+    vi.clearAllMocks();
+    const db = Object.assign(vi.fn(), {
+      destroy: vi.fn().mockResolvedValue(undefined),
+      withSchema: vi.fn(() => ({
+        table: vi.fn(() => ({ first: vi.fn().mockResolvedValue(null) })),
+      })),
+      raw: vi.fn(async (sql: string) => {
+        if (typeof sql === 'string' && sql.includes('pg_namespace')) {
+          return { rows: [{ nspname: 'catalog' }, { nspname: 'media' }] };
+        }
+        return { rows: [] };
+      }),
+    });
+    const productPhotos: IntrospectedTable = {
+      name: 'product_photos',
+      kind: 'table',
+      rowCount: 80,
+      columns: [
+        { name: 'id', type: 'uuid', nullable: false, isPrimaryKey: true },
+        { name: 'product_id', type: 'uuid', nullable: false, isPrimaryKey: false },
+        { name: 'url', type: 'text', nullable: false, isPrimaryKey: false },
+      ],
+    };
+
+    promptMocks.select.mockImplementation(({ message }: { message: string }) => {
+      if (message.startsWith('Database type')) return Promise.resolve('postgres');
+      if (message.startsWith('Which table contains')) return Promise.resolve('products');
+      if (message.startsWith('Which column is the unique listing id')) {
+        return Promise.resolve('id');
+      }
+      if (message.startsWith('Which reverse proxy')) return Promise.resolve('bundled');
+      if (message.startsWith('Which schema holds the related table')) {
+        return Promise.resolve('media');
+      }
+      if (message.startsWith('Which table or view holds related rows')) {
+        return Promise.resolve('product_photos');
+      }
+      if (message.startsWith('Which column on product_photos joins')) {
+        return Promise.resolve('product_id');
+      }
+      if (message.startsWith('Which column on products does product_photos.product_id')) {
+        return Promise.resolve('id');
+      }
+      const fieldMatch = /^Which column contains the (\w+)\?$/.exec(message);
+      if (fieldMatch && ['title', 'price', 'currency'].includes(fieldMatch[1]!)) {
+        return Promise.resolve(fieldMatch[1]);
+      }
+      return Promise.resolve('\0unmapped');
+    });
+    promptMocks.input.mockImplementation(({ message }: { message: string }) => {
+      if (message.startsWith('Host')) return Promise.resolve('database.example.com');
+      if (message.startsWith('Port')) return Promise.resolve('5432');
+      if (message.startsWith('Database name')) return Promise.resolve('shop');
+      if (message.startsWith('PostgreSQL schema')) return Promise.resolve('catalog');
+      if (message.startsWith('Public DNS name')) {
+        return Promise.resolve('connector.merchant.example');
+      }
+      return Promise.resolve('reader');
+    });
+    promptMocks.password.mockResolvedValue('p@ss#word');
+    promptMocks.confirm.mockImplementation(({ message }: { message: string }) =>
+      Promise.resolve(
+        !message.startsWith('Does this database require TLS') &&
+          !message.startsWith('Add a related table or view that has no foreign key'),
+      ),
+    );
+    promptMocks.checkbox.mockImplementation(({ message }: { message: string }) => {
+      if (message.startsWith('Which columns should be searchable')) {
+        return Promise.resolve(['title']);
+      }
+      if (message.startsWith('Select columns from product_photos')) return Promise.resolve(['url']);
+      return Promise.resolve([]);
+    });
+    vi.mocked(introspectDatabase).mockResolvedValueOnce({
+      db: db as never,
+      result: {
+        tables: [
+          {
+            name: 'products',
+            kind: 'table',
+            rowCount: 40,
+            columns: [
+              { name: 'id', type: 'uuid', nullable: false, isPrimaryKey: true },
+              { name: 'title', type: 'text', nullable: false, isPrimaryKey: false },
+              { name: 'price', type: 'numeric', nullable: false, isPrimaryKey: false },
+              { name: 'currency', type: 'varchar', nullable: false, isPrimaryKey: false },
+            ],
+          },
+        ],
+        foreignKeys: [],
+      },
+      retriedWithTls: false,
+    });
+    vi.mocked(introspectTables).mockImplementation(async (_db, schema) =>
+      schema === 'media' ? [productPhotos] : [],
+    );
+
+    try {
+      process.chdir(directory);
+      await runWizard();
+
+      expect(promptMocks.select).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: 'Which schema holds the related table (for example photos)?',
+          default: 'catalog',
+          choices: [
+            { name: 'catalog (inventory)', value: 'catalog' },
+            { name: 'media', value: 'media' },
+          ],
+        }),
+      );
+      expect(promptMocks.select).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: 'Which table or view holds related rows (for example photos)?',
+          default: 'product_photos',
+          choices: [
+            { name: 'None — continue without a related table', value: '\0none' },
+            { name: 'product_photos (table, 80 rows)', value: 'product_photos' },
+          ],
+        }),
+      );
+      expect(promptMocks.select).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: 'Which column on product_photos joins to products?',
+          default: 'product_id',
+        }),
+      );
+      expect(promptMocks.select).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: 'Which column on products does product_photos.product_id match?',
+          default: 'id',
+        }),
+      );
+      const config = loadExistingSetupConfig(
+        join(directory, 'connector.config.yml'),
+        join(directory, '.env'),
+      );
+      expect(config.resources.inventory.relations?.['product_photos__product_id']).toMatchObject({
+        schema: 'media',
+        table: 'product_photos',
+        foreignKey: '"product_id"',
+        referenceKey: '"id"',
+        imageUrlField: 'url',
+      });
+    } finally {
+      process.chdir(previousDirectory);
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("samples image type values ordered by the relation table's primary key, so a type only on recently-inserted rows is still offered for the images filter (#27231)", async () => {
     const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
     const previousDirectory = process.cwd();
@@ -3628,9 +3832,7 @@ describe('runWizard', () => {
       await runWizard();
 
       expect(db.raw).toHaveBeenCalledWith(
-        expect.stringContaining(
-          `FROM "merchant_data"."${imageTable}" WHERE "type" IS NOT NULL ORDER BY "id" DESC`,
-        ),
+        expect.stringContaining(`FROM "merchant_data"."${imageTable}" ORDER BY "id" DESC`),
         expect.anything(),
       );
       expect(promptMocks.checkbox).toHaveBeenCalledWith(

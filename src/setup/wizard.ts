@@ -24,6 +24,7 @@ import {
   formatSetupTableChoice,
   introspectDatabase,
   introspectTables,
+  listReadableSchemas,
   type IntrospectedColumn,
   type IntrospectedTable,
 } from './introspect.js';
@@ -366,20 +367,28 @@ async function collectStatusValues(
 export const IMAGE_TYPE_VALUE_SCAN_LIMIT = 5_000;
 export const IMAGE_TYPE_VALUE_PROMPT_LIMIT = 25;
 
+/** Sentinel for the images-relation "Include every type" checkbox. */
+const INCLUDE_EVERY_IMAGE_TYPE_VALUE = '\0all-image-types';
+/** Sentinel for the images-relation "No type" checkbox (SQL NULL). */
+const NO_IMAGE_TYPE_VALUE = '\0no-image-type';
+
 /**
- * Sample distinct non-null values of one column on a relation table, capped
- * so a high-cardinality or huge child table can't hang setup. Used to build
+ * Sample distinct values of one column on a relation table, capped so a
+ * high-cardinality or huge child table can't hang setup. Used to build
  * the images relation's `filter:` choices.
  *
- * A child table (e.g. one row per photo) is routinely *larger* than its
- * parent catalog, not smaller, so this is exposed to the same heap-order skew
- * `collectStatusValues` guards against for #25985: an unordered bounded scan
- * can miss a type value (e.g. a `'featured'` tag added to only the most
- * recently inserted rows) that never appears in the first
- * `IMAGE_TYPE_VALUE_SCAN_LIMIT` rows. When the relation table has a primary
- * key, order the scan by it (descending) as a best-effort recency proxy —
- * imperfect for non-sequential keys like UUIDs, but strictly better than an
- * arbitrary heap-order sample, and free since the column is always indexed.
+ * SQL NULL stays in the bounded sample so setup can offer a distinct No type
+ * choice; named types are still sorted and capped at
+ * `IMAGE_TYPE_VALUE_PROMPT_LIMIT`. A child table (e.g. one row per photo) is
+ * routinely *larger* than its parent catalog, not smaller, so this is exposed
+ * to the same heap-order skew `collectStatusValues` guards against for
+ * #25985: an unordered bounded scan can miss a type value (e.g. a `'featured'`
+ * tag added to only the most recently inserted rows) that never appears in
+ * the first `IMAGE_TYPE_VALUE_SCAN_LIMIT` rows. When the relation table has a
+ * primary key, order the scan by it (descending) as a best-effort recency
+ * proxy — imperfect for non-sequential keys like UUIDs, but strictly better
+ * than an arbitrary heap-order sample, and free since the column is always
+ * indexed.
  */
 async function collectDistinctColumnValues(
   db: Awaited<ReturnType<typeof introspectDatabase>>['db'],
@@ -387,17 +396,27 @@ async function collectDistinctColumnValues(
   table: string,
   column: string,
   orderColumn?: string,
-): Promise<string[]> {
+): Promise<{ values: string[]; hasNull: boolean }> {
   const orderByClause = orderColumn
     ? `ORDER BY ${escapeRawFragmentPlaceholders(quoteIfNeeded(orderColumn))} DESC `
     : '';
   const quotedColumn = escapeRawFragmentPlaceholders(quoteIfNeeded(column));
   const result = await db.raw<{ rows: Array<{ value: unknown }> }>(
     `SELECT DISTINCT "value" FROM (SELECT ${quotedColumn} AS "value" FROM ${qualifiedTable(schema, table)} ` +
-      `WHERE ${quotedColumn} IS NOT NULL ${orderByClause}LIMIT ?) AS "sampled_rows" LIMIT ?`,
-    [IMAGE_TYPE_VALUE_SCAN_LIMIT, IMAGE_TYPE_VALUE_PROMPT_LIMIT + 1],
+      `${orderByClause}LIMIT ?) AS "sampled_rows"`,
+    [IMAGE_TYPE_VALUE_SCAN_LIMIT],
   );
-  return Array.from(new Set(result.rows.map((row) => String(row.value)))).sort();
+  const hasNull = result.rows.some((row) => row.value === null);
+  const values = Array.from(
+    new Set(result.rows.filter((row) => row.value !== null).map((row) => String(row.value))),
+  ).sort();
+  return { values, hasNull };
+}
+
+function imageTypeFilterPredicate(typeColumn: string, value: string): string {
+  return value === NO_IMAGE_TYPE_VALUE
+    ? `${quoteIfNeeded(typeColumn)} IS NULL`
+    : `${quoteIfNeeded(typeColumn)} = ${toConfigLiteral(value)}`;
 }
 
 /**
@@ -804,7 +823,7 @@ export const EMPTY_RELATION_FK_HINT =
 async function collectConfiguredRelation(options: {
   suggestion: RelationSuggestion;
   relTable: IntrospectedTable;
-  selectedSchema: string;
+  relationSchema: string;
   selectedTableName: string;
   parentColumns: IntrospectedColumn[];
   idColumn: string;
@@ -816,7 +835,7 @@ async function collectConfiguredRelation(options: {
   const {
     suggestion,
     relTable,
-    selectedSchema,
+    relationSchema,
     selectedTableName,
     parentColumns,
     idColumn,
@@ -889,7 +908,7 @@ async function collectConfiguredRelation(options: {
   }
 
   const relation: RelationConfig = {
-    schema: selectedSchema,
+    schema: relationSchema,
     table: suggestion.table,
     foreignKey: quoteIfNeeded(suggestion.foreignKeyColumn),
     referenceKey: quoteIfNeeded(suggestion.toColumn ?? idColumn),
@@ -939,24 +958,30 @@ async function collectConfiguredRelation(options: {
     // it with a broader, type-only predicate on a rerun.
     if (typeColumn) {
       const pkColumn = relTable.columns.find((col) => col.isPrimaryKey);
-      const distinctTypeValues = await collectDistinctColumnValues(
-        db,
-        selectedSchema,
-        suggestion.table,
-        typeColumn,
-        pkColumn?.name,
-      );
-      // With no sampled types, preserve a saved policy and let a new mapping
-      // defer photos until a later run can offer the available types.
-      if (distinctTypeValues.length > 0 || existingRelation === undefined) {
+      const { values: distinctTypeValues, hasNull: sampleHasNull } =
+        await collectDistinctColumnValues(
+          db,
+          relationSchema,
+          suggestion.table,
+          typeColumn,
+          pkColumn?.name,
+        );
+      // With no sampled types (named or SQL NULL), preserve a saved policy
+      // and let a new mapping defer photos until a later run can offer them.
+      if (distinctTypeValues.length > 0 || sampleHasNull || existingRelation === undefined) {
         const presentedValues = distinctTypeValues.slice(0, IMAGE_TYPE_VALUE_PROMPT_LIMIT);
         const savedFilter = existingRelation?.filter;
         const savedValues = presentedValues.filter((value) =>
           savedFilter?.includes(toConfigLiteral(value)),
         );
-        const savedTypeFilter = savedValues
-          .map((value) => `${quoteIfNeeded(typeColumn)} = ${toConfigLiteral(value)}`)
-          .join(' OR ');
+        const nullPredicate = `${quoteIfNeeded(typeColumn)} IS NULL`;
+        const savedHasNull =
+          savedFilter !== undefined &&
+          normalizeFilterClause(savedFilter).includes(normalizeFilterClause(nullPredicate));
+        const savedTypeFilter = [
+          ...savedValues.map((value) => imageTypeFilterPredicate(typeColumn, value)),
+          ...(savedHasNull ? [nullPredicate] : []),
+        ].join(' OR ');
         const customFilter =
           savedFilter !== undefined &&
           normalizeFilterClause(savedFilter) !== normalizeFilterClause('FALSE') &&
@@ -973,7 +998,7 @@ async function collectConfiguredRelation(options: {
         } else {
           const includedValues = await checkbox({
             message:
-              presentedValues.length === 0
+              presentedValues.length === 0 && !sampleHasNull
                 ? `No "${typeColumn}" values found on ${suggestion.table}. Leave the choice unchecked to defer publishing photos until types are available.`
                 : `Which "${typeColumn}" values on ${suggestion.table} are customer-facing photos? (unchecked values — e.g. thumbnails, icons, invoices — are left out of images[])`,
             choices: [
@@ -985,9 +1010,18 @@ async function collectConfiguredRelation(options: {
                     existingRelation.filter.includes(toConfigLiteral(value))
                   : /gallery|featured|photo|primary|main|hero/i.test(value),
               })),
+              ...(sampleHasNull
+                ? [
+                    {
+                      name: 'No type',
+                      value: NO_IMAGE_TYPE_VALUE,
+                      checked: Boolean(existingRelation && savedHasNull),
+                    },
+                  ]
+                : []),
               {
                 name: 'Include every type (including thumbnails, icons, invoices, and values not shown)',
-                value: '\0all-image-types',
+                value: INCLUDE_EVERY_IMAGE_TYPE_VALUE,
                 // A saved relation without a filter is the earlier Include
                 // every type choice; defaulting it off would silently narrow
                 // the photos on an unrelated setup rerun.
@@ -997,11 +1031,11 @@ async function collectConfiguredRelation(options: {
           });
           // No checked types means no photos, including when clearing a saved
           // filter. Only the explicit all-types choice may remove the predicate.
-          if (!includedValues.includes('\0all-image-types')) {
+          if (!includedValues.includes(INCLUDE_EVERY_IMAGE_TYPE_VALUE)) {
             relation['filter'] =
               includedValues.length > 0
                 ? includedValues
-                    .map((value) => `${quoteIfNeeded(typeColumn)} = ${toConfigLiteral(value)}`)
+                    .map((value) => imageTypeFilterPredicate(typeColumn, value))
                     .join(' OR ')
                 : 'FALSE';
           } else {
@@ -1846,10 +1880,10 @@ export async function runWizard(): Promise<void> {
     relationSuggestions.map((suggestion) => suggestion.table),
   );
 
-  const findExistingRelation = (table: string, foreignKey: string) =>
+  const findExistingRelation = (table: string, foreignKey: string, relationSchema: string) =>
     Object.entries(sameTable ? (existingInventory.relations ?? {}) : {}).find(
       ([, relation]) =>
-        (relation.schema ?? selectedSchema) === selectedSchema &&
+        (relation.schema ?? selectedSchema) === relationSchema &&
         relation.table === table &&
         unquoteIdentifier(relation.foreignKey) === foreignKey,
     );
@@ -1864,6 +1898,7 @@ export async function runWizard(): Promise<void> {
     const existingRelationEntry = findExistingRelation(
       suggestion.table,
       suggestion.foreignKeyColumn,
+      selectedSchema,
     );
     if (existingRelationEntry) askedRelationNames.add(existingRelationEntry[0]);
 
@@ -1876,7 +1911,7 @@ export async function runWizard(): Promise<void> {
       const configured = await collectConfiguredRelation({
         suggestion,
         relTable,
-        selectedSchema,
+        relationSchema: selectedSchema,
         selectedTableName,
         parentColumns: selectedTable.columns,
         idColumn,
@@ -1892,21 +1927,30 @@ export async function runWizard(): Promise<void> {
   // Views cannot be FOREIGN KEY targets, and unconstrained child tables never
   // appear in suggestRelations — offer a manual table/join picker so photos
   // stored that way can still be written as the same `relations:` shape.
+  // Photos may live in another readable schema; first-time setup has to pick
+  // that schema here, because YAML-only extra-schema lookup is a rerun path.
   if (relationSuggestions.length === 0) {
     console.log(EMPTY_RELATION_FK_HINT);
   }
 
+  const readableSchemas = await listReadableSchemas(db, selectedSchema);
+  const hasOtherSchemas = readableSchemas.some((schema) => schema !== selectedSchema);
+
   let offerManualPicker = relationSuggestions.length === 0;
   while (true) {
-    const addedTables = new Set(Object.values(relations).map((relation) => relation.table));
-    const remainingTables = result.tables.filter(
+    const addedKeys = new Set(
+      Object.values(relations).map(
+        (relation) => `${relation.schema ?? selectedSchema}.${relation.table}`,
+      ),
+    );
+    const remainingInventoryTables = result.tables.filter(
       (table) =>
         table.name !== selectedTableName &&
         table.columns.length > 0 &&
-        !addedTables.has(table.name) &&
+        !addedKeys.has(`${selectedSchema}.${table.name}`) &&
         !suggestedRelationTables.has(table.name),
     );
-    if (remainingTables.length === 0) break;
+    if (remainingInventoryTables.length === 0 && !hasOtherSchemas) break;
 
     if (!offerManualPicker) {
       const addManual = await confirm({
@@ -1916,6 +1960,42 @@ export async function runWizard(): Promise<void> {
       if (!addManual) break;
     }
     offerManualPicker = false;
+
+    const relationSchema =
+      readableSchemas.length > 1
+        ? await select({
+            message: 'Which schema holds the related table (for example photos)?',
+            choices: readableSchemas.map((schema) => ({
+              name: schema === selectedSchema ? `${schema} (inventory)` : schema,
+              value: schema,
+            })),
+            default: selectedSchema,
+          })
+        : selectedSchema;
+
+    const relTables = await loadRelationTables(
+      db,
+      relationSchema,
+      selectedSchema,
+      result.tables,
+      extraSchemaTables,
+    );
+    if (relTables === null) {
+      console.log(`Could not read schema ${relationSchema}.`);
+      continue;
+    }
+
+    const remainingTables = relTables.filter(
+      (table) =>
+        !(relationSchema === selectedSchema && table.name === selectedTableName) &&
+        table.columns.length > 0 &&
+        !addedKeys.has(`${relationSchema}.${table.name}`) &&
+        !(relationSchema === selectedSchema && suggestedRelationTables.has(table.name)),
+    );
+    if (remainingTables.length === 0) {
+      console.log(`No remaining related tables in schema ${relationSchema}.`);
+      continue;
+    }
 
     const imageLike = remainingTables.find((table) => classifyRelationType(table) === 'images');
     const tableName = await select({
@@ -1947,7 +2027,7 @@ export async function runWizard(): Promise<void> {
       ...(suggestedFk ? { default: suggestedFk } : {}),
     });
 
-    const existingRelationEntry = findExistingRelation(tableName, foreignKeyColumn);
+    const existingRelationEntry = findExistingRelation(tableName, foreignKeyColumn, relationSchema);
     if (existingRelationEntry) askedRelationNames.add(existingRelationEntry[0]);
 
     // The child column may join a non-id parent column (sku/permalink, #32166).
@@ -1974,7 +2054,7 @@ export async function runWizard(): Promise<void> {
     const configured = await collectConfiguredRelation({
       suggestion,
       relTable,
-      selectedSchema,
+      relationSchema,
       selectedTableName,
       parentColumns: selectedTable.columns,
       idColumn,

@@ -417,6 +417,32 @@ export async function introspectTables(db: Knex, schema: string): Promise<Intros
   return tables;
 }
 
+/**
+ * Schemas the connector role can USE, excluding catalogs. Fresh setup uses this
+ * so a photo table in another schema can be chosen when adding a relation.
+ * Falls back to the inventory schema when the catalogs cannot be read.
+ */
+export async function listReadableSchemas(db: Knex, selectedSchema: string): Promise<string[]> {
+  try {
+    const result = await db.raw<{ rows: { nspname: string }[] }>(
+      `SELECT n.nspname
+       FROM pg_namespace n
+       WHERE n.nspname <> 'information_schema'
+         AND n.nspname NOT LIKE 'pg_%'
+         AND has_schema_privilege(n.oid, 'USAGE')
+       ORDER BY n.nspname`,
+    );
+    const names = result.rows
+      .map((row) => row.nspname)
+      .filter((name): name is string => typeof name === 'string' && name.length > 0);
+    if (names.length === 0) return [selectedSchema];
+    if (!names.includes(selectedSchema)) names.unshift(selectedSchema);
+    return names;
+  } catch {
+    return [selectedSchema];
+  }
+}
+
 async function introspectForeignKeys(db: Knex, schema: string): Promise<ForeignKeyInfo[]> {
   // Read from the PostgreSQL catalogs instead of information_schema. A foreign key's
   // local and referenced columns are paired positionally in pg_constraint.conkey /
