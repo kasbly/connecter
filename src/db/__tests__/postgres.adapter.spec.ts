@@ -1181,6 +1181,19 @@ describe('PostgresAdapter list count (#17420)', () => {
     expect(itemQuery.sql).toContain('from "catalog"."Car"');
   });
 
+  it('reads a foreign catalog relation on list and detail from the setup config', async () => {
+    const { countQuery, dataQuery } = await runListQuery({
+      count: 2,
+      schema: 'bridge',
+      table: 'products',
+    });
+    const itemQuery = await runQueryById({ schema: 'bridge', table: 'products', id: 'new' });
+
+    expect(dataQuery.sql).toContain('from "bridge"."products"');
+    expect(countQuery.sql).toContain('from "bridge"."products"');
+    expect(itemQuery.sql).toContain('from "bridge"."products"');
+  });
+
   it('still applies the same filter and ILIKE search predicates to the bounded count', async () => {
     const conditions: QueryCondition[] = [
       { column: 'year', operator: '=', value: 2024 },
@@ -1527,12 +1540,12 @@ describe('PostgresAdapter list count (#17420)', () => {
 
     const { countQuery, dataQuery } = await runListQuery({ count: 1, conditions });
 
-    expect(dataQuery.sql).toContain('updatedAt >= ?');
-    expect(dataQuery.sql).not.toContain('pg_typeof');
-    expect(dataQuery.sql).not.toContain('?::numeric');
-    expect(countQuery.sql).not.toContain('pg_typeof');
-    expect(dataQuery.bindings[0]).toBe(1710000000);
-    expect(countQuery.bindings[0]).toBe(1710000000);
+    expect(dataQuery.sql).toContain(isTextColumnExpression('updatedAt'));
+    expect(dataQuery.sql).toContain(`${safeNumericRangeExpression('updatedAt')} >= ?::numeric`);
+    expect(dataQuery.sql).toContain('ELSE updatedAt >= ? END');
+    expect(countQuery.sql).toContain(isTextColumnExpression('updatedAt'));
+    expect(dataQuery.bindings.slice(0, 2)).toEqual([1710000000, 1710000000]);
+    expect(countQuery.bindings.slice(0, 2)).toEqual([1710000000, 1710000000]);
   });
 
   it('keeps a fractional Unix-second checkpoint inclusive without DATE promotion', async () => {
@@ -1549,11 +1562,65 @@ describe('PostgresAdapter list count (#17420)', () => {
 
     const { countQuery, dataQuery } = await runListQuery({ count: 1, conditions });
 
-    expect(dataQuery.sql).toContain('updatedAt >= ?::numeric');
-    expect(dataQuery.sql).not.toContain('pg_typeof');
-    expect(countQuery.sql).toContain('updatedAt >= ?::numeric');
-    expect(dataQuery.bindings[0]).toBe(1710000000.5);
-    expect(countQuery.bindings[0]).toBe(1710000000.5);
+    expect(dataQuery.sql).toContain(isTextColumnExpression('updatedAt'));
+    expect(dataQuery.sql).toContain(`${safeNumericRangeExpression('updatedAt')} >= ?::numeric`);
+    expect(dataQuery.sql).toContain('ELSE updatedAt >= ?::numeric END');
+    expect(countQuery.sql).toContain(`${safeNumericRangeExpression('updatedAt')} >= ?::numeric`);
+    expect(dataQuery.bindings.slice(0, 2)).toEqual([1710000000.5, 1710000000.5]);
+    expect(countQuery.bindings.slice(0, 2)).toEqual([1710000000.5, 1710000000.5]);
+  });
+
+  it('compares epoch-valued text updatedSince numerically so a March checkpoint keeps the later product', async () => {
+    const checkpoint = '2026-03-01T00:00:00.000Z';
+    const february = Date.parse('2026-02-02T00:00:00.000Z');
+    const march31 = Date.parse('2026-03-31T23:33:20.000Z');
+    const { conditions } = buildQuery(
+      { updatedSince: checkpoint },
+      {
+        table: 'products',
+        idColumn: 'sku',
+        updatedAtColumn: '"updated_at"',
+        updatedAtEpoch: 'ms',
+        fields: { title: 'title', price: 'price' },
+      },
+    );
+
+    const { countQuery, dataQuery } = await runListQuery({
+      count: 1,
+      conditions,
+      dataRows: [{ sku: 'later', price: 10, updated_at: String(march31) }],
+    });
+
+    expect(dataQuery.sql).toContain(isTextColumnExpression('"updated_at"'));
+    expect(dataQuery.sql).toContain(`${safeNumericRangeExpression('"updated_at"')} >= ?::numeric`);
+    expect(dataQuery.sql).toContain('ELSE "updated_at" >= ? END');
+    expect(dataQuery.sql).not.toContain(isoTextInstantExpression('"updated_at"'));
+    expect(countQuery.sql).toContain(`${safeNumericRangeExpression('"updated_at"')} >= ?::numeric`);
+    expect(dataQuery.bindings.slice(0, 2)).toEqual([
+      Date.parse(checkpoint),
+      Date.parse(checkpoint),
+    ]);
+    expect(countQuery.bindings.slice(0, 2)).toEqual(dataQuery.bindings.slice(0, 2));
+    expect(february).toBeLessThan(Date.parse(checkpoint));
+    expect(march31).toBeGreaterThan(Date.parse(checkpoint));
+  });
+
+  it('keeps ISO text dates on the instant comparison when epoch units are omitted', async () => {
+    const { conditions } = buildQuery(
+      { updatedSince: '2026-03-01T00:00:00Z' },
+      {
+        table: 'products',
+        idColumn: 'sku',
+        updatedAtColumn: '"updated_at"',
+        fields: { title: 'title', price: 'price' },
+      },
+    );
+
+    const { dataQuery } = await runListQuery({ count: 1, conditions });
+
+    expect(dataQuery.sql).toContain(dateAwareUpdatedSince('"updated_at"'));
+    expect(dataQuery.sql).toContain(isoTextInstantExpression('"updated_at"'));
+    expect(dataQuery.bindings.slice(0, 4)).toEqual(Array(4).fill('2026-03-01T00:00:00.000Z'));
   });
 
   it('escapes `?` in a DATE-aware updatedSince comparison (#38180)', async () => {

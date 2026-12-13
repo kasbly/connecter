@@ -846,6 +846,7 @@ describe('buildQuery', () => {
       column: 'updatedAt',
       operator: '>=',
       value: expected,
+      numericCompare: true,
     });
   });
 

@@ -552,7 +552,7 @@ export async function verifyUniqueListingIdColumn(
   }
 }
 
-/** Build the optional last-updated prompt; numeric columns get a separate epoch-units prompt. */
+/** Build the optional last-updated prompt; numeric and epoch-valued text columns get a units prompt. */
 export function getUpdatedAtColumnPrompt(
   columns: Array<{ name: string }>,
   suggestedColumn?: string | null,
@@ -1310,6 +1310,10 @@ export async function runWizard(): Promise<void> {
       .map((suggestion) => [suggestion.columnName, suggestion.suggestedMapping]),
   );
   const existingInventory = existingConfig?.resources.inventory;
+  const sameTable =
+    existingInventory !== undefined &&
+    existingInventory.table === selectedTableName &&
+    (existingInventory.schema ?? selectedSchema) === selectedSchema;
   const suggestedId =
     getExistingMappingSelection(
       existingInventory?.idColumn,
@@ -1344,25 +1348,29 @@ export async function runWizard(): Promise<void> {
   );
   const updatedAtColumn =
     selectedUpdatedAt === UNMAPPED_FIELD_VALUE ? undefined : selectedUpdatedAt;
-  const updatedAtType = selectedTable.columns
-    .find((column) => column.name === updatedAtColumn)
-    ?.type.trim()
-    .toLowerCase();
+  const updatedAtColumnMeta = selectedTable.columns.find(
+    (column) => column.name === updatedAtColumn,
+  );
+  const updatedAtType = updatedAtColumnMeta?.type.trim().toLowerCase() ?? '';
   let updatedAtEpoch: 's' | 'ms' | undefined;
-  if (
-    updatedAtColumn &&
-    updatedAtType &&
-    /^(smallint|integer|bigint|decimal|numeric|real|double precision|float)/.test(updatedAtType)
-  ) {
+  const numericUpdatedAt =
+    /^(smallint|integer|bigint|decimal|numeric|real|double precision|float)/.test(updatedAtType);
+  const textUpdatedAt = updatedAtColumnMeta !== undefined && isTextColumn(updatedAtColumnMeta);
+  if (updatedAtColumn && (numericUpdatedAt || textUpdatedAt)) {
     const sample = await sampleUpdatedAtValue(
       db,
       selectedSchema,
       selectedTableName,
       updatedAtColumn,
     );
-    updatedAtEpoch = await select(
-      getUpdatedAtEpochPrompt(sample, existingInventory?.updatedAtEpoch),
-    );
+    // Numeric columns always need units. Text columns only do when the sample
+    // is Unix-epoch digits (or a previous answer already stored units), so ISO
+    // date strings keep the instant comparison and omit `updatedAtEpoch`.
+    if (numericUpdatedAt || sample !== undefined || existingInventory?.updatedAtEpoch) {
+      updatedAtEpoch = await select(
+        getUpdatedAtEpochPrompt(sample, existingInventory?.updatedAtEpoch),
+      );
+    }
   }
   const allColumnNames = selectedTable.columns.map((c) => c.name);
 
@@ -1374,12 +1382,17 @@ export async function runWizard(): Promise<void> {
     const suggestedColumn = suggestions.find(
       (suggestion) => suggestion.mappingType === 'field' && suggestion.suggestedMapping === field,
     )?.columnName;
-    const existingMapping = existingConfig?.resources.inventory.fields[field];
+    const existingMapping = existingInventory?.fields[field];
     const existingSelection = getExistingMappingSelection(existingMapping, allColumnNames);
+    // Missing fields.images on a same-table rerun is the saved "Do not map"
+    // choice. Falling back to the inferred column remaps thumbnails the
+    // operator already skipped.
+    const keepSavedImageSkip =
+      field === 'images' && sameTable && existingSelection === undefined && !existingMapping;
     const prompt = getFieldMappingPrompt(
       field,
       selectedTable.columns,
-      existingSelection ?? suggestedColumn,
+      keepSavedImageSkip ? undefined : (existingSelection ?? suggestedColumn),
       !existingSelection && existingMapping?.startsWith("'") === true,
     );
     const selectedValue = await select(prompt);
@@ -1715,10 +1728,6 @@ export async function runWizard(): Promise<void> {
   // the three detected clauses alone would silently expose the rows it hid.
   // They only apply to the same table: another table's clauses name columns
   // this one may not have.
-  const sameTable =
-    existingInventory !== undefined &&
-    existingInventory.table === selectedTableName &&
-    (existingInventory.schema ?? selectedSchema) === selectedSchema;
   if (existingBaseFilter !== undefined && sameTable) {
     if (existingClauses) {
       for (const clause of existingClauses) {

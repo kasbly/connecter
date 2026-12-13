@@ -4,6 +4,12 @@ export interface QueryCondition {
   value: string | number | string[];
   /** Optional group key — search conditions with the same group are OR'd, different groups are AND'd */
   _group?: string;
+  /**
+   * Compare a numeric `updatedSince` bound as numbers, including when the
+   * last-updated column is text holding Unix epoch digits. Generic `>=`
+   * filters keep the native comparison.
+   */
+  numericCompare?: boolean;
 }
 
 export interface PaginationOptions {

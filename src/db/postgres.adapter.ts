@@ -347,8 +347,27 @@ export class PostgresAdapter implements DatabaseAdapter {
         );
         continue;
       }
-      // A fractional Unix-second bound must be numeric so bigint epoch columns
-      // do not 22P02 while decimal/numeric columns stay inclusive at .500.
+      // Epoch bounds compare numerically. Text columns store those digits as
+      // characters, so a native `>=` against a typed integer bind raises 42883
+      // and a leftover ISO string misses every row. Guarded `::numeric` skips
+      // non-digit placeholders the way year-range filters do. Integer columns
+      // keep the native bind; fractional Unix seconds stay `::numeric` so
+      // bigint does not 22P02 while decimal/numeric stays inclusive at .500.
+      if (
+        condition.operator === '>=' &&
+        typeof condition.value === 'number' &&
+        condition.numericCompare
+      ) {
+        const column = escapeRawFragmentPlaceholders(condition.column);
+        const nativeBound = Number.isInteger(condition.value) ? '?' : '?::numeric';
+        queryBuilder = queryBuilder.whereRaw(
+          `(CASE WHEN ${isTextColumnExpression(column)} THEN ${safeNumericRangeExpression(column)} >= ?::numeric ELSE ${column} >= ${nativeBound} END)`,
+          [condition.value, condition.value],
+        );
+        continue;
+      }
+      // A fractional Unix-second bound without `numericCompare` still needs
+      // `::numeric` so bigint epoch columns do not 22P02.
       if (
         condition.operator === '>=' &&
         typeof condition.value === 'number' &&

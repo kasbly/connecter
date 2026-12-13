@@ -138,13 +138,15 @@ fails; use it yourself when troubleshooting a merchant's mapping.
 Paginated inventory search with filters.
 
 Numeric Unix last-updated values are emitted as ISO timestamps (seconds below
-`1e12` in absolute value, otherwise milliseconds). For an integer epoch column,
-set `resources.inventory.updatedAtEpoch` to `s` or `ms` alongside
-`updatedAtColumn`; setup asks for these units when a numeric column is selected.
-This also converts `updatedSince` into a bound in the source units, keeping
-fractional Unix seconds so a decimal/numeric column stays inclusive at a
-sub-second checkpoint. Whole-second and millisecond cutoffs stay integers.
-Omit `updatedAtEpoch` for PostgreSQL timestamp/date columns.
+`1e12` in absolute value, otherwise milliseconds). For an integer epoch column
+or a text column that stores Unix epoch digits, set
+`resources.inventory.updatedAtEpoch` to `s` or `ms` alongside `updatedAtColumn`;
+setup asks for these units when a numeric column is selected, or when a sampled
+text value looks like an epoch. This also converts `updatedSince` into a bound
+in the source units, keeping fractional Unix seconds so a decimal/numeric
+column stays inclusive at a sub-second checkpoint. Whole-second and millisecond
+cutoffs stay integers. Omit `updatedAtEpoch` for PostgreSQL timestamp/date
+columns and for text columns that already store ISO dates.
 
 | Parameter       | Type            | Description                                                                                                                                                         |
 | --------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

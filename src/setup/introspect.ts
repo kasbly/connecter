@@ -227,10 +227,11 @@ export async function introspectTables(db: Knex, schema: string): Promise<Intros
     `SELECT table_name AS name,
             CASE table_type
               WHEN 'BASE TABLE' THEN 'table'
+              WHEN 'FOREIGN' THEN 'table'
               ELSE 'view'
             END AS kind
      FROM information_schema.tables
-     WHERE table_schema = ? AND table_type IN ('BASE TABLE', 'VIEW')
+     WHERE table_schema = ? AND table_type IN ('BASE TABLE', 'VIEW', 'FOREIGN')
        AND NOT EXISTS (
          SELECT 1
          FROM pg_class c

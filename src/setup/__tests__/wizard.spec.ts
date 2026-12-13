@@ -132,11 +132,18 @@ function mockWizardProbeFailureSetup(
   epoch?: 's' | 'ms',
   compositeKey = false,
   schema = 'merchant_data',
+  updatedAtType = 'bigint',
+  isoTextUpdatedAt = false,
 ) {
+  const mapUpdatedAt = Boolean(epoch) || isoTextUpdatedAt;
   const db = Object.assign(vi.fn(), {
     destroy: vi.fn().mockResolvedValue(undefined),
     raw: vi.fn().mockResolvedValue({
-      rows: epoch ? [{ value: epoch === 'ms' ? '1710000000000' : '1710000000' }] : [],
+      rows: epoch
+        ? [{ value: epoch === 'ms' ? '1710000000000' : '1710000000' }]
+        : isoTextUpdatedAt
+          ? [{ value: '2026-03-31T23:33:20.000Z' }]
+          : [],
     }),
     withSchema: vi.fn(() => ({
       table: vi.fn(() => ({ first: vi.fn().mockResolvedValue(null) })),
@@ -147,7 +154,7 @@ function mockWizardProbeFailureSetup(
   promptMocks.select.mockImplementationOnce(() => Promise.resolve(tableName));
   promptMocks.select.mockImplementationOnce(() => Promise.resolve('sku'));
   promptMocks.select.mockImplementationOnce(() =>
-    Promise.resolve(epoch ? 'updated_at' : '\0unmapped'),
+    Promise.resolve(mapUpdatedAt ? 'updated_at' : '\0unmapped'),
   );
   if (epoch) {
     promptMocks.select.mockImplementationOnce((prompt: { default: 's' | 'ms' }) =>
@@ -202,8 +209,15 @@ function mockWizardProbeFailureSetup(
             { name: 'title', type: 'text', nullable: false, isPrimaryKey: false },
             { name: 'price', type: 'numeric', nullable: false, isPrimaryKey: false },
             { name: 'currency', type: 'varchar', nullable: false, isPrimaryKey: false },
-            ...(epoch
-              ? [{ name: 'updated_at', type: 'bigint', nullable: true, isPrimaryKey: false }]
+            ...(mapUpdatedAt
+              ? [
+                  {
+                    name: 'updated_at',
+                    type: isoTextUpdatedAt ? 'text' : updatedAtType,
+                    nullable: true,
+                    isPrimaryKey: false,
+                  },
+                ]
               : []),
           ],
         },
@@ -541,6 +555,26 @@ describe('getFieldMappingPrompt', () => {
     expect(prompt.message).toContain('public site origin in Step 6a');
     expect(prompt.message).not.toContain('are dropped');
   });
+
+  it('preselects the inferred image column on a first run and still offers Do not map', () => {
+    const prompt = getFieldMappingPrompt(
+      'images',
+      [{ name: 'image_url', type: 'text' }],
+      'image_url',
+    );
+
+    expect(prompt.default).toBe('image_url');
+    expect(prompt.choices.map((choice) => choice.value)).toContain('image_url');
+    expect(prompt.choices.map((choice) => choice.value)).toContain(UNMAPPED_FIELD_VALUE);
+  });
+
+  it('defaults a saved unmapped image field to Do not map while still offering the column', () => {
+    const prompt = getFieldMappingPrompt('images', [{ name: 'image_url', type: 'text' }]);
+
+    expect(prompt.default).toBe(UNMAPPED_FIELD_VALUE);
+    expect(prompt.choices.map((choice) => choice.value)).toContain('image_url');
+    expect(prompt.choices.map((choice) => choice.value)).toContain(UNMAPPED_FIELD_VALUE);
+  });
 });
 
 describe('formatMissingRequiredMappingsError', () => {
@@ -699,6 +733,13 @@ describe('a `?` in a column name reaches knex as a literal (#36834)', () => {
     expect(wire.count).toBe(0);
     expect(wire.sql).toContain('SELECT "Updated?" AS "value" FROM "catalog"."products"');
     expect(wire.sql).toContain('WHERE "Updated?" IS NOT NULL LIMIT 1');
+  });
+
+  it('reads a digit-string sample from a text last-updated column', async () => {
+    const db = { raw: vi.fn().mockResolvedValue({ rows: [{ value: '1775000000000' }] }) };
+    await expect(
+      sampleUpdatedAtValue(db as never, 'catalog', 'products', 'updated_at'),
+    ).resolves.toBe(1775000000000);
   });
 });
 
@@ -1360,6 +1401,92 @@ describe('runWizard', () => {
         expect.objectContaining({ message: 'Which table contains your products/inventory?' }),
       );
     } finally {
+      process.chdir(previousDirectory);
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('finishes setup when discovery’s only catalog is a PostgreSQL foreign table', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
+    const previousDirectory = process.cwd();
+    const db = Object.assign(vi.fn(), {
+      destroy: vi.fn().mockResolvedValue(undefined),
+      raw: vi.fn().mockResolvedValue({ rows: [] }),
+    });
+
+    vi.clearAllMocks();
+    promptMocks.select.mockImplementation(
+      (prompt: { message: string; default?: string; choices: Array<{ value: string }> }) => {
+        if (prompt.message.startsWith('Database type')) return Promise.resolve('postgres');
+        if (prompt.message.startsWith('Which table contains')) {
+          expect(prompt.choices).toEqual([{ name: 'products (table, 2 rows)', value: 'products' }]);
+          return Promise.resolve('products');
+        }
+        if (prompt.message.startsWith('Which column is the unique listing id'))
+          return Promise.resolve('id');
+        if (prompt.message.startsWith('Which reverse proxy')) return Promise.resolve('none');
+        const field = /^Which column contains the (\w+)\?$/.exec(prompt.message)?.[1];
+        if (field && ['title', 'price', 'currency'].includes(field)) return Promise.resolve(field);
+        return Promise.resolve(UNMAPPED_FIELD_VALUE);
+      },
+    );
+    promptMocks.input.mockImplementation(({ message }: { message: string }) => {
+      if (message.startsWith('Host')) return Promise.resolve('database.example.com');
+      if (message.startsWith('Port')) return Promise.resolve('5432');
+      if (message.startsWith('Database name')) return Promise.resolve('catalog');
+      if (message.startsWith('PostgreSQL schema')) return Promise.resolve('bridge');
+      return Promise.resolve('reader');
+    });
+    promptMocks.password.mockResolvedValue('p@ss#word');
+    promptMocks.confirm.mockImplementation(({ message }: { message: string }) =>
+      Promise.resolve(!message.startsWith('Does this database require TLS')),
+    );
+    promptMocks.checkbox.mockImplementation(({ message }) => {
+      if (message.startsWith('Which columns should be searchable'))
+        return Promise.resolve(['title']);
+      return Promise.resolve([]);
+    });
+    vi.mocked(introspectDatabase).mockResolvedValueOnce({
+      db: db as never,
+      result: {
+        tables: [
+          {
+            name: 'products',
+            kind: 'table',
+            rowCount: 2,
+            columns: [
+              { name: 'id', type: 'uuid', nullable: false, isPrimaryKey: true },
+              { name: 'title', type: 'text', nullable: false, isPrimaryKey: false },
+              { name: 'price', type: 'numeric', nullable: false, isPrimaryKey: false },
+              { name: 'currency', type: 'varchar', nullable: false, isPrimaryKey: false },
+            ],
+          },
+        ],
+        foreignKeys: [],
+      },
+      retriedWithTls: false,
+    });
+
+    try {
+      process.chdir(directory);
+      await runWizard();
+      const inventory = loadExistingSetupConfig(
+        join(directory, 'connector.config.yml'),
+        join(directory, '.env'),
+      ).resources.inventory;
+      expect(inventory.schema).toBe('bridge');
+      expect(inventory.table).toBe('products');
+      expect(inventory.idColumn).toBe('"id"');
+      expect(inventory.fields).toMatchObject({
+        title: '"title"',
+        price: '"price"',
+        currency: '"currency"',
+      });
+      expect(introspectionMocks.introspectDatabase).toHaveBeenCalledWith(
+        expect.objectContaining({ schema: 'bridge' }),
+      );
+    } finally {
+      vi.clearAllMocks();
       process.chdir(previousDirectory);
       rmSync(directory, { recursive: true, force: true });
     }
@@ -5551,6 +5678,106 @@ describe('runWizard', () => {
     }
   });
 
+  it('keeps a skipped inventory image column unmapped when a same-table rerun accepts defaults', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
+    const previousDirectory = process.cwd();
+    const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const productsTable = {
+      name: 'products',
+      kind: 'table' as const,
+      rowCount: 10,
+      columns: [
+        { name: 'id', type: 'uuid', nullable: false, isPrimaryKey: true },
+        { name: 'title', type: 'text', nullable: false, isPrimaryKey: false },
+        { name: 'price', type: 'numeric', nullable: false, isPrimaryKey: false },
+        { name: 'currency', type: 'varchar', nullable: false, isPrimaryKey: false },
+        { name: 'image_url', type: 'text', nullable: true, isPrimaryKey: false },
+      ],
+    };
+    const thumbnailRow = {
+      id: 'p1',
+      title: 'Item',
+      price: 10,
+      currency: 'SAR',
+      image_url: 'https://cdn.example/thumb.jpg',
+    };
+
+    const mockPrompts = (imagesAnswer: 'skip' | 'defaults') => {
+      promptMocks.select.mockImplementation(
+        (prompt: { message: string; default?: string; choices: Array<{ value: string }> }) => {
+          if (prompt.message.startsWith('Database type')) return Promise.resolve('postgres');
+          if (prompt.message.startsWith('Which table contains')) return Promise.resolve('products');
+          if (prompt.message.startsWith('Which column is the unique listing id')) {
+            return Promise.resolve('id');
+          }
+          if (prompt.message.startsWith('Which reverse proxy')) return Promise.resolve('none');
+          if (prompt.message.startsWith('Which column contains the images')) {
+            expect(prompt.choices.map((choice) => choice.value)).toContain('image_url');
+            expect(prompt.choices.map((choice) => choice.value)).toContain(UNMAPPED_FIELD_VALUE);
+            if (imagesAnswer === 'skip') {
+              expect(prompt.default).toBe('image_url');
+              return Promise.resolve(UNMAPPED_FIELD_VALUE);
+            }
+            expect(prompt.default).toBe(UNMAPPED_FIELD_VALUE);
+            return Promise.resolve(prompt.default);
+          }
+          const field = /^Which column contains the (\w+)\?$/.exec(prompt.message)?.[1];
+          if (field && ['title', 'price', 'currency'].includes(field)) {
+            return Promise.resolve(imagesAnswer === 'defaults' ? prompt.default : field);
+          }
+          return Promise.resolve(
+            imagesAnswer === 'defaults'
+              ? (prompt.default ?? UNMAPPED_FIELD_VALUE)
+              : UNMAPPED_FIELD_VALUE,
+          );
+        },
+      );
+      promptMocks.input.mockImplementation(({ message }: { message: string }) => {
+        if (message.startsWith('Host')) return Promise.resolve('database.example.com');
+        if (message.startsWith('Port')) return Promise.resolve('5432');
+        if (message.startsWith('Database name')) return Promise.resolve('catalog');
+        if (message.startsWith('PostgreSQL schema')) return Promise.resolve('public');
+        return Promise.resolve('reader');
+      });
+      promptMocks.password.mockResolvedValue('p@ss#word');
+      promptMocks.confirm.mockImplementation(({ message }: { message: string }) =>
+        Promise.resolve(!message.startsWith('Does this database require TLS')),
+      );
+      promptMocks.checkbox.mockResolvedValue([]);
+      vi.mocked(introspectDatabase).mockResolvedValue({
+        db: Object.assign(vi.fn(), { destroy: vi.fn().mockResolvedValue(undefined) }) as never,
+        result: { tables: [productsTable], foreignKeys: [] },
+        retriedWithTls: false,
+      });
+    };
+
+    const expectImagesUnmapped = () => {
+      const inventory = loadExistingSetupConfig(
+        join(directory, 'connector.config.yml'),
+        join(directory, '.env'),
+      ).resources.inventory;
+      expect(inventory.fields).not.toHaveProperty('images');
+      expect(mapRowToInventoryItem(thumbnailRow, inventory, new Map()).images).toEqual([]);
+    };
+
+    try {
+      process.chdir(directory);
+      vi.clearAllMocks();
+      mockPrompts('skip');
+      await runWizard();
+      expectImagesUnmapped();
+
+      vi.clearAllMocks();
+      mockPrompts('defaults');
+      await runWizard();
+      expectImagesUnmapped();
+    } finally {
+      consoleLog.mockRestore();
+      process.chdir(previousDirectory);
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it.each(['bundled', 'none', 'custom'] as const)(
     'keeps a loopback DB_HOST for host-side commands and writes CONNECTOR_CONTAINER_DB_HOST only when %s offers Docker (#28984, #37400)',
     async (topology) => {
@@ -6335,13 +6562,128 @@ describe('runWizard', () => {
         ).toBe('2024-03-09T16:00:00.000Z');
         expect(
           buildQuery({ updatedSince: '2024-03-09T16:00:00Z' }, inventory).conditions,
-        ).toContainEqual({ column: '"updated_at"', operator: '>=', value: Number(raw) });
+        ).toContainEqual({
+          column: '"updated_at"',
+          operator: '>=',
+          value: Number(raw),
+          numericCompare: true,
+        });
       } finally {
         process.chdir(previousDirectory);
         rmSync(directory, { recursive: true, force: true });
       }
     },
   );
+
+  it.each(['text', 'character varying', 'varchar'] as const)(
+    'saves millisecond units for an epoch-valued %s last-updated column',
+    async (updatedAtType) => {
+      const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
+      const previousDirectory = process.cwd();
+      const db = mockWizardProbeFailureSetup(
+        'available_products',
+        '5432',
+        'ms',
+        false,
+        'merchant_data',
+        updatedAtType,
+      );
+      const february = String(Date.parse('2026-02-02T00:00:00.000Z'));
+      const march31 = String(Date.parse('2026-03-31T23:33:20.000Z'));
+      const checkpoint = '2026-03-01T00:00:00.000Z';
+      try {
+        process.chdir(directory);
+        await runWizard();
+        const { inventory } = loadExistingSetupConfig(
+          join(directory, 'connector.config.yml'),
+          join(directory, '.env'),
+        ).resources;
+        expect(inventory.updatedAtColumn).toBe('"updated_at"');
+        expect(inventory.updatedAtEpoch).toBe('ms');
+        const epochPrompt = promptMocks.select.mock.calls
+          .map((call) => call[0] as { message: string; default: string })
+          .find((prompt) => prompt.message.startsWith('Which Unix timestamp units'));
+        expect(epochPrompt?.default).toBe('ms');
+        expect(epochPrompt?.message).toContain('Sampled value: 1710000000000.');
+        expect(
+          [february, march31].map(
+            (raw) =>
+              mapRowToInventoryItem(
+                { sku: '1', title: 'Test', price: 100, currency: 'SAR', updated_at: raw },
+                inventory,
+                new Map(),
+              ).updatedAt,
+          ),
+        ).toEqual(['2026-02-02T00:00:00.000Z', '2026-03-31T23:33:20.000Z']);
+        const bound = buildQuery({ updatedSince: checkpoint }, inventory).conditions.find(
+          (condition) => condition.operator === '>=',
+        )?.value;
+        expect(bound).toBe(Date.parse(checkpoint));
+        expect([february, march31].filter((raw) => Number(raw) >= Number(bound))).toEqual([
+          march31,
+        ]);
+      } finally {
+        process.chdir(previousDirectory);
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('omits epoch units for an ISO text last-updated column', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
+    const previousDirectory = process.cwd();
+    const db = mockWizardProbeFailureSetup(
+      'available_products',
+      '5432',
+      undefined,
+      false,
+      'merchant_data',
+      'text',
+      true,
+    );
+    try {
+      process.chdir(directory);
+      await runWizard();
+      const { inventory } = loadExistingSetupConfig(
+        join(directory, 'connector.config.yml'),
+        join(directory, '.env'),
+      ).resources;
+      expect(inventory.updatedAtColumn).toBe('"updated_at"');
+      expect(inventory.updatedAtEpoch).toBeUndefined();
+      expect(
+        promptMocks.select.mock.calls
+          .map((call) => call[0] as { message: string })
+          .some((prompt) => prompt.message.startsWith('Which Unix timestamp units')),
+      ).toBe(false);
+      expect(
+        mapRowToInventoryItem(
+          {
+            sku: '1',
+            title: 'Test',
+            price: 100,
+            currency: 'SAR',
+            updated_at: '2026-03-31T23:33:20.000Z',
+          },
+          inventory,
+          new Map(),
+        ).updatedAt,
+      ).toBe('2026-03-31T23:33:20.000Z');
+      expect(
+        buildQuery({ updatedSince: '2026-03-01T00:00:00Z' }, inventory).conditions,
+      ).toContainEqual({
+        column: '"updated_at"',
+        operator: '>=',
+        value: '2026-03-01T00:00:00.000Z',
+      });
+      expect(db.raw).toHaveBeenCalledWith(
+        'SELECT "updated_at" AS "value" FROM "merchant_data"."available_products" ' +
+          'WHERE "updated_at" IS NOT NULL LIMIT 1',
+      );
+    } finally {
+      process.chdir(previousDirectory);
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 
   it('falls back to seconds when a numeric last-updated column cannot be sampled', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));

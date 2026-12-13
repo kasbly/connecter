@@ -25,9 +25,10 @@ function parseEpochSample(value: unknown): number | undefined {
 }
 
 /**
- * Units prompt for a numeric last-updated column. A sampled value picks the
- * default (`abs < 1e12` → seconds). Zero is the same instant in either unit, so
- * keep a previous answer. With no sample, keep a previous answer, else seconds.
+ * Units prompt for a numeric or epoch-valued text last-updated column. A
+ * sampled value picks the default (`abs < 1e12` → seconds). Zero is the same
+ * instant in either unit, so keep a previous answer. With no sample, keep a
+ * previous answer, else seconds.
  */
 export function getUpdatedAtEpochPrompt(
   sample: number | undefined,
@@ -54,7 +55,7 @@ export function getUpdatedAtEpochPrompt(
   };
 }
 
-/** One non-null value from a numeric last-updated column, or undefined when it cannot be read. */
+/** One non-null numeric or digit-string value from a last-updated column, or undefined when it cannot be read. */
 export async function sampleUpdatedAtValue(
   db: Knex,
   schema: string,

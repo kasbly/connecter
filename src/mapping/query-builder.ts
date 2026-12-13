@@ -451,10 +451,12 @@ export function buildQuery(params: RawQueryParams, config: InventoryResourceConf
       // (#38180) or compare a UTC clock against a zone-less source clock
       // (#40408). timestamptz keeps the same ISO bind. Epoch columns keep
       // fractional Unix seconds; the adapter casts a non-integer bound to
-      // numeric so bigint columns do not reject the parameter.
+      // numeric so bigint columns do not reject the parameter. Text columns
+      // that store those digits compare through `numericCompare`.
       value: config.updatedAtEpoch
         ? toEpochUpdatedSinceBound(updatedSince, config.updatedAtEpoch)
         : new Date(updatedSince).toISOString(),
+      ...(config.updatedAtEpoch ? { numericCompare: true } : {}),
     });
   }
 

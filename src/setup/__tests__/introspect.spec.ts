@@ -431,7 +431,7 @@ describe('introspectDatabase', () => {
 
     expect(db.raw).toHaveBeenNthCalledWith(
       2,
-      expect.stringContaining("table_type IN ('BASE TABLE', 'VIEW')"),
+      expect.stringContaining("table_type IN ('BASE TABLE', 'VIEW', 'FOREIGN')"),
       ['catalog', 'catalog'],
     );
     expect(db.raw).toHaveBeenNthCalledWith(2, expect.stringContaining("c.relkind = 'm'"), [
@@ -447,6 +447,66 @@ describe('introspectDatabase', () => {
           columns: [
             { name: 'id', type: 'uuid', nullable: false, isPrimaryKey: false },
             { name: 'title', type: 'text', nullable: false, isPrimaryKey: false },
+          ],
+        },
+      ],
+      foreignKeys: [],
+    });
+  });
+
+  it('returns a foreign table when it is the schema’s only inventory object', async () => {
+    const db = {
+      raw: vi
+        .fn()
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce({ rows: [{ name: 'products', kind: 'table' }] })
+        .mockResolvedValueOnce({
+          rows: [
+            { column_name: 'id', data_type: 'uuid', udt_name: 'uuid', is_nullable: 'NO' },
+            { column_name: 'title', data_type: 'text', udt_name: 'text', is_nullable: 'NO' },
+            { column_name: 'price', data_type: 'numeric', udt_name: 'numeric', is_nullable: 'NO' },
+          ],
+        })
+        .mockResolvedValueOnce({ rows: [{ column_name: 'id' }] })
+        .mockResolvedValueOnce({ rows: [{ estimate: '2' }] })
+        .mockResolvedValueOnce({ rows: [] }),
+      destroy: vi.fn().mockResolvedValue(undefined),
+    };
+    knexMock.mockReturnValueOnce(db);
+
+    const result = await introspectDatabase({ ...connection, schema: 'bridge' });
+
+    expect(db.raw).toHaveBeenNthCalledWith(
+      2,
+      expect.stringContaining("table_type IN ('BASE TABLE', 'VIEW', 'FOREIGN')"),
+      ['bridge', 'bridge'],
+    );
+    expect(db.raw).toHaveBeenNthCalledWith(
+      2,
+      expect.stringContaining("WHEN 'FOREIGN' THEN 'table'"),
+      ['bridge', 'bridge'],
+    );
+    expect(db.raw).toHaveBeenNthCalledWith(
+      3,
+      expect.stringContaining('WHERE table_name = ? AND table_schema = ?'),
+      ['products', 'bridge'],
+    );
+    expect(result.result).toEqual({
+      tables: [
+        {
+          name: 'products',
+          kind: 'table',
+          rowCount: 2,
+          columns: [
+            { name: 'id', type: 'uuid', udtName: 'uuid', nullable: false, isPrimaryKey: true },
+            { name: 'title', type: 'text', udtName: 'text', nullable: false, isPrimaryKey: false },
+            {
+              name: 'price',
+              type: 'numeric',
+              udtName: 'numeric',
+              nullable: false,
+              isPrimaryKey: false,
+            },
           ],
         },
       ],
