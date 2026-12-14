@@ -2211,6 +2211,35 @@ describe('PostgresAdapter `?` in a mapped column name (#36834)', () => {
     expect(dataQuery.sql).toContain("metadata \\? 'published'");
     expect(dataQuery.sql).not.toContain('\\\\?');
   });
+
+  // #42543: a role with column-level SELECT grants cannot read `SELECT *`.
+  it('searches a filtered relation through a projection of only the columns it needs', async () => {
+    const config: InventoryResourceConfig = {
+      table: 'cars',
+      idColumn: 'id',
+      fields: { title: 'title' },
+      searchableColumns: ['title'],
+      relations: {
+        features: {
+          table: 'features',
+          foreignKey: 'product_id',
+          referenceKey: 'id',
+          fields: { label: 'label' },
+          flatten: 'label',
+          filter: 'features.enabled = TRUE',
+        },
+      },
+    } as never;
+    const { dataQuery } = await runListQuery({
+      count: 0,
+      conditions: buildQuery({ search: 'battery' }, config).conditions,
+    });
+
+    expect(dataQuery.sql).toContain(
+      '(SELECT product_id, label FROM "public"."features" WHERE (features.enabled = TRUE))',
+    );
+    expect(dataQuery.sql).not.toMatch(/select \*/i);
+  });
 });
 
 // #40410: Knex's table builder reads ` as ` as an alias and a dot as a

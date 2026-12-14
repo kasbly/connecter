@@ -267,11 +267,55 @@ describe('buildQuery', () => {
 
     expect(column).toBeDefined();
     expect(column).toContain(
-      'FROM (SELECT * FROM "public"."features" WHERE ("features".enabled IS TRUE)) AS __kasbly_search_relation',
+      'FROM (SELECT listing_id, name FROM "public"."features" WHERE ("features".enabled IS TRUE)) AS __kasbly_search_relation',
     );
     expect(column).toContain('WHERE __kasbly_search_relation.listing_id = "public"."Car".id');
     expect(column).not.toMatch(
       /AS __kasbly_search_relation WHERE .*AND \("features"\.enabled IS TRUE\)/,
+    );
+  });
+
+  it('projects only the columns the outer query reads from a filtered relation (#42543)', () => {
+    const searchColumn = (relation: Record<string, unknown>) =>
+      buildQuery(
+        { search: 'battery' },
+        {
+          ...baseConfig,
+          searchableColumns: undefined,
+          relations: {
+            features: {
+              table: 'features',
+              foreignKey: 'product_id',
+              referenceKey: 'id',
+              fields: { label: 'label' },
+              flatten: 'label',
+              filter: 'features.enabled = TRUE',
+              ...relation,
+            },
+          },
+        },
+      ).conditions.find((condition) => condition.column.includes('features'))?.column;
+
+    // A role with column-level grants cannot SELECT * from the table.
+    const plain = searchColumn({});
+    expect(plain).toContain(
+      'FROM (SELECT product_id, label FROM "public"."features" WHERE (features.enabled = TRUE)) AS __kasbly_search_relation',
+    );
+    expect(plain).not.toContain('SELECT *');
+
+    expect(searchColumn({ orderBy: { column: 'position', direction: 'asc' } })).toContain(
+      '(SELECT product_id, label, position FROM "public"."features"',
+    );
+    // A sort column that is already projected, or quotes the same name, is listed once.
+    expect(searchColumn({ orderBy: { column: '"label"', direction: 'desc' } })).toContain(
+      '(SELECT product_id, label FROM "public"."features"',
+    );
+    expect(searchColumn({ foreignKey: 'label' })).toContain(
+      '(SELECT label FROM "public"."features"',
+    );
+    // The unfiltered relation still reads the table directly.
+    expect(searchColumn({ filter: undefined })).toContain(
+      'FROM "public"."features" AS __kasbly_search_relation',
     );
   });
 

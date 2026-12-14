@@ -45,6 +45,37 @@ function flattenedRelationSearchOrderBy(
   );
 }
 
+/** The name PostgreSQL resolves a safe column expression to, for de-duplication. */
+function resolvedColumnName(expression: string): string {
+  return expression.startsWith('"')
+    ? expression.slice(1, -1).replaceAll('""', '"')
+    : expression.toLowerCase();
+}
+
+/**
+ * The columns the outer search query reads from a filtered relation: the join
+ * key, the flattened field and the sort column. Projecting only these keeps
+ * the derived table inside a connector role that has column-level SELECT
+ * grants, where `SELECT *` fails with 42501 (#42543).
+ */
+function filteredRelationProjection(
+  foreignKey: string,
+  flattenedColumn: string,
+  orderBy: RelationOrderByConfig | undefined,
+): string {
+  const columns = [foreignKey, flattenedColumn];
+  if (orderBy && isSafeOrderByColumn(orderBy.column)) columns.push(orderBy.column);
+  const seen = new Set<string>();
+  return columns
+    .filter((column) => {
+      const name = resolvedColumnName(column);
+      if (seen.has(name)) return false;
+      seen.add(name);
+      return true;
+    })
+    .join(', ');
+}
+
 /**
  * Flattened relations whose search subquery the database rejected (SQLSTATE
  * `42883`, e.g. a `varchar` child join column against an `integer` parent
@@ -105,8 +136,10 @@ export function getRelationSearchExpressions(
     // A table-qualified filter (`"features".enabled`) is valid against the
     // source table, but PostgreSQL cannot resolve that name after the child is
     // aliased as `__kasbly_search_relation`. Apply the filter first, then alias.
+    // Project only the columns the outer query uses; `SELECT *` needs SELECT on
+    // every column of the table, which a column-grant role does not have.
     const relationFrom = relation.filter
-      ? `(SELECT * FROM ${relationTable} WHERE (${relation.filter}))`
+      ? `(SELECT ${filteredRelationProjection(relation.foreignKey, flattenedColumn, relation.orderBy)} FROM ${relationTable} WHERE (${relation.filter}))`
       : relationTable;
 
     // Placeholder escaping happens once, in the adapter, for the whole expression.

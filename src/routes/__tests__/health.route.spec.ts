@@ -299,7 +299,7 @@ describe('health route', () => {
     expect(
       searchColumns.some((column) =>
         column.includes(
-          'FROM (SELECT * FROM "public"."features" WHERE ("features".enabled IS TRUE)) AS __kasbly_search_relation',
+          'FROM (SELECT listing_id, name FROM "public"."features" WHERE ("features".enabled IS TRUE)) AS __kasbly_search_relation',
         ),
       ),
     ).toBe(true);
