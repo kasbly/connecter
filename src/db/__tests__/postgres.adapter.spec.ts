@@ -628,6 +628,19 @@ describe('buildOrderByClause', () => {
     expect(clause).not.toContain('?');
   });
 
+  it.each(['desc', 'asc'] as const)(
+    'orders epoch text by its numeric value before its native order, %s',
+    (direction) => {
+      const sort = { column: '"updated_at"', direction, epochText: true, tiebreaker: 'id' };
+      const dir = direction.toUpperCase();
+      const epoch = `CASE WHEN ${isTextColumnExpression('"updated_at"')} THEN ${safeNumericRangeExpression('"updated_at"')} END`;
+      expect(buildOrderByClause(sort)).toBe(
+        `${epoch} ${dir} NULLS LAST, "updated_at" ${dir} NULLS LAST, id DESC`,
+      );
+      expect(() => buildOrderByClause({ ...sort, column: 'x; DROP TABLE t' })).toThrow(/unsafe/);
+    },
+  );
+
   it('still refuses an unsafe column on an ISO text instant sort', () => {
     expect(() =>
       buildOrderByClause({ column: 'x; DROP TABLE t', direction: 'desc', isoTextInstant: true }),

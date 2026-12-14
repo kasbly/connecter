@@ -95,6 +95,11 @@ export function buildOrderByClause(sort: SortOptions): string {
       `${escapeRawFragmentPlaceholders(isoTextInstantExpression(sort.column))} ${direction} NULLS LAST, ` +
       clause;
   }
+  if (sort.epochText && !sort.numeric) {
+    // Numeric value first (NULL unless the column is epoch text), native order second.
+    const epochValue = `CASE WHEN ${isTextColumnExpression(sort.column)} THEN ${safeNumericRangeExpression(sort.column)} END`;
+    clause = `${escapeRawFragmentPlaceholders(epochValue)} ${direction} NULLS LAST, ${clause}`;
+  }
 
   if (sort.tiebreaker === undefined || sort.tiebreaker === sort.column) {
     return clause;

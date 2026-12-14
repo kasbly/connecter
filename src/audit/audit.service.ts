@@ -234,7 +234,14 @@ export class AuditService {
       if (line.length === 0) return false;
       try {
         const entry = JSON.parse(line.toString('utf8')) as AuditEntry;
-        if (options.since && entry.ts < options.since) return true;
+        // Keep scanning past an older entry: a backward clock adjustment can put
+        // an older timestamp ahead of newer ones in append order. The shared
+        // scan budget below still bounds the walk.
+        if (options.since && entry.ts < options.since) {
+          scanned++;
+          if (scanned >= countLimit) totalIsCapped = true;
+          return totalIsCapped;
+        }
 
         const cursor = options.continuation;
         if (cursor && remainingCursorSkips > 0) {

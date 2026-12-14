@@ -578,7 +578,7 @@ describe('AuditService', () => {
     }
   });
 
-  it('stops at the since boundary without applying a line-count cap', async () => {
+  it('bounds the scan past entries below the since cutoff', async () => {
     const svc = new AuditService({
       enabled: true,
       filePath: TEST_FILE,
@@ -597,7 +597,39 @@ describe('AuditService', () => {
       since: '9999-01-01T00:00:00Z',
     });
 
-    expect(result).toEqual({ entries: [], total: 0, totalIsCapped: false, continuation: null });
+    expect(result).toEqual({ entries: [], total: 0, totalIsCapped: true, continuation: null });
+  });
+
+  it('keeps entries at or after since when a backward clock leaves an older ts after a newer one', async () => {
+    const svc = new AuditService({
+      enabled: true,
+      filePath: TEST_FILE,
+      maxFileSizeMB: 50,
+      maxFiles: 10,
+      retentionDays: 90,
+    });
+    // Append order: newer ts first, then an older one after the clock moved
+    // back, then a third newer entry.
+    svc.log(makeEntry({ ts: '2026-01-01T00:00:02.000Z', items: 1 }));
+    svc.log(makeEntry({ ts: '2026-01-01T00:00:01.000Z', items: 2 }));
+
+    const afterCorrection = await svc.query({
+      page: 1,
+      pageSize: 10,
+      since: '2026-01-01T00:00:01.500Z',
+    });
+    expect(afterCorrection.entries.map((entry) => entry.items)).toEqual([1]);
+    expect(afterCorrection.total).toBe(1);
+
+    svc.log(makeEntry({ ts: '2026-01-01T00:00:03.000Z', items: 3 }));
+    const inclusive = await svc.query({
+      page: 1,
+      pageSize: 10,
+      since: '2026-01-01T00:00:02.000Z',
+    });
+    expect(inclusive.entries.map((entry) => entry.items)).toEqual([3, 1]);
+    expect(inclusive.total).toBe(2);
+    expect(inclusive.totalIsCapped).toBe(false);
   });
 
   it('follows a continuation through original entries while newer reads append (#38178)', async () => {

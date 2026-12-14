@@ -55,6 +55,13 @@ export interface SortOptions {
    */
   isoTextInstant?: boolean;
   /**
+   * Order a `text`/`varchar` column of Unix epoch digits by its numeric value
+   * instead of its characters (`'001765000000'` is newer than `'1764000000'`).
+   * Values that are not numeric sort after those that are, in native order.
+   * Native numeric columns are unaffected.
+   */
+  epochText?: boolean;
+  /**
    * Unique column appended as a final `DESC` sort key so a page is taken from a
    * totally ordered result set. Without it, rows sharing the `column` value have
    * no defined order between two `LIMIT`/`OFFSET` requests, so page 2 can repeat

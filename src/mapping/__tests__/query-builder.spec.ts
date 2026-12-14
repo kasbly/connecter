@@ -60,11 +60,12 @@ describe('getDefaultSort', () => {
     });
   });
 
-  it('leaves an integer-epoch updatedAt on its native order (#39099)', () => {
+  it('orders an epoch updatedAt numerically, not as ISO text (#39099)', () => {
     expect(getDefaultSort({ ...baseConfig, updatedAtEpoch: 's' })).toEqual({
       column: 'updatedAt',
       direction: 'desc',
       tiebreaker: 'id',
+      epochText: true,
     });
   });
 });
@@ -1013,6 +1014,34 @@ describe('buildQuery', () => {
           buildQuery({ sortBy: 'updatedAt' }, { ...baseConfig, updatedAtEpoch: 'ms' }).sort
             .isoTextInstant,
         ).toBeUndefined();
+      });
+
+      it.each(['s', 'ms'] as const)(
+        'orders a mapped epoch (%s) update column numerically in the default and explicit sorts',
+        (updatedAtEpoch) => {
+          const config: InventoryResourceConfig = { ...baseConfig, updatedAtEpoch };
+          const expected = {
+            column: 'updatedAt',
+            direction: 'desc',
+            tiebreaker: 'id',
+            epochText: true,
+          };
+          expect(buildQuery({}, config).sort).toEqual(expected);
+          expect(buildQuery({ sortBy: 'updatedAt', sortDirection: 'desc' }, config).sort).toEqual(
+            expected,
+          );
+          expect(buildQuery({ sortBy: 'updatedAt', sortDirection: 'asc' }, config).sort).toEqual({
+            ...expected,
+            direction: 'asc',
+          });
+          expect(getDefaultSort(config)).toEqual(expected);
+        },
+      );
+
+      it('does not order epoch text for other sorts or without epoch units', () => {
+        const config: InventoryResourceConfig = { ...baseConfig, updatedAtEpoch: 's' };
+        expect(buildQuery({ sortBy: 'price' }, config).sort.epochText).toBeUndefined();
+        expect(buildQuery({ sortBy: 'updatedAt' }, baseConfig).sort.epochText).toBeUndefined();
       });
 
       it('reports sortBy as ignored when price is a literal', () => {

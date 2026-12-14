@@ -688,6 +688,44 @@ describe('introspectDatabase', () => {
     );
   });
 
+  it('offers only the granted columns of a partially readable materialized view', async () => {
+    const columns = [
+      { column_name: 'id', granted: true },
+      { column_name: 'title', granted: true },
+      { column_name: 'description', granted: false },
+    ];
+    // Stands in for the catalog: the ungranted column is dropped only when the
+    // materialized-view column query asks about SELECT on that attribute.
+    const db = {
+      raw: vi.fn(async (sql: string, _bindings?: string[]) => {
+        if (sql.includes('FROM information_schema.tables')) {
+          return { rows: [{ name: 'published_inventory', kind: 'materialized view' }] };
+        }
+        if (sql.includes('FROM pg_attribute a') && sql.includes('format_type')) {
+          const checksSelect = /AND has_column_privilege\(c\.oid, a\.attnum, 'SELECT'\)/.test(sql);
+          return {
+            rows: columns
+              .filter((column) => column.granted || !checksSelect)
+              .map(({ column_name }) => ({
+                column_name,
+                data_type: 'text',
+                udt_name: 'text',
+                is_nullable: 'NO',
+              })),
+          };
+        }
+        if (sql.includes('c.reltuples::bigint AS estimate')) return { rows: [{ estimate: '5' }] };
+        return { rows: [] };
+      }),
+    };
+    knexMock.mockReturnValueOnce(db);
+
+    const { result } = await introspectDatabase({ ...connection, schema: 'catalog' });
+
+    expect(result.tables).toHaveLength(1);
+    expect(result.tables[0]!.columns.map((column) => column.name)).toEqual(['id', 'title']);
+  });
+
   it('excludes child partitions and cloned foreign keys from relation discovery', async () => {
     const db = {
       raw: vi

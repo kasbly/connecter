@@ -256,12 +256,26 @@ function resolveCanonicalSortColumn(
  * Whether sorting this column must compare ISO text timestamps by instant. The
  * adapter only applies it to character columns, so a native timestamp column
  * (or an integer epoch, which `updatedAtEpoch` declares) keeps its own order
- * (#39099).
+ * (#39099). Epoch text uses `sortsByEpochText` instead.
  */
 function sortsByIsoTextInstant(column: string, config: InventoryResourceConfig): boolean {
   return (
     config.updatedAtColumn !== undefined &&
     !config.updatedAtEpoch &&
+    normalizeSortColumn(column) === normalizeSortColumn(config.updatedAtColumn)
+  );
+}
+
+/**
+ * Whether sorting this column must compare Unix epoch text numerically. A text
+ * column of epoch digits orders lexicographically, so `'001765000000'` sorts
+ * before `'1764000000'` although it is the newer instant. The adapter only
+ * applies it to character columns, so a real numeric column keeps its own order.
+ */
+function sortsByEpochText(column: string, config: InventoryResourceConfig): boolean {
+  return (
+    config.updatedAtColumn !== undefined &&
+    !!config.updatedAtEpoch &&
     normalizeSortColumn(column) === normalizeSortColumn(config.updatedAtColumn)
   );
 }
@@ -343,6 +357,7 @@ export function getDefaultSort(config: InventoryResourceConfig): SortOptions {
       column,
       direction: 'desc',
       ...(sortsByIsoTextInstant(column, config) ? { isoTextInstant: true } : {}),
+      ...(sortsByEpochText(column, config) ? { epochText: true } : {}),
     },
     config,
   );
@@ -584,6 +599,7 @@ export function buildQuery(params: RawQueryParams, config: InventoryResourceConf
         direction: sortDirection,
         ...(sortsByPrice ? { numeric: true } : {}),
         ...(sortsByIsoTextInstant(sortBy, config) ? { isoTextInstant: true } : {}),
+        ...(sortsByEpochText(sortBy, config) ? { epochText: true } : {}),
       },
       config,
     ),

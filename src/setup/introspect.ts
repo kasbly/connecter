@@ -292,6 +292,7 @@ export async function introspectTables(db: Knex, schema: string): Promise<Intros
                AND n.nspname = ?
                AND a.attnum > 0
                AND NOT a.attisdropped
+               AND has_column_privilege(c.oid, a.attnum, 'SELECT')
              ORDER BY a.attnum`,
             [tableName, schema],
           )
