@@ -169,7 +169,25 @@ const inventoryResourceSchema = z.object({
   attributes: z.record(z.string(), z.string()).optional(),
   searchableColumns: z.array(z.string()).optional(),
   filterableColumns: z.record(z.string(), filterableColumnSchema).optional(),
-  relations: z.record(z.string(), relationSchema).optional(),
+  relations: z
+    .record(z.string(), relationSchema)
+    .superRefine((relations, ctx) => {
+      // `fields` maps alias -> physical column, and the rows the mapper reads are keyed by
+      // alias, so `imageUrlField` and `flatten` must name an alias, not the column behind it.
+      for (const [relationName, relation] of Object.entries(relations)) {
+        const aliases = Object.keys(relation.fields);
+        for (const selector of ['imageUrlField', 'flatten'] as const) {
+          const value = relation[selector];
+          if (value === undefined || Object.hasOwn(relation.fields, value)) continue;
+          ctx.addIssue({
+            code: 'custom',
+            path: [relationName, selector],
+            message: `Relation "${relationName}": ${selector} "${value}" is not a field alias of this relation. ${selector} must name a key of "fields" (the alias), not the physical column. Available field aliases: ${aliases.length > 0 ? aliases.join(', ') : '(none)'}.`,
+          });
+        }
+      }
+    })
+    .optional(),
 });
 
 const resourcesSchema = z.object({

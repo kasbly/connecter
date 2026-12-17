@@ -235,6 +235,56 @@ describe('connectorConfigSchema inventory fields', () => {
     });
   });
 
+  describe('relation selectors', () => {
+    const parseRelation = (relation: Record<string, unknown>) =>
+      connectorConfigSchema.safeParse({
+        ...createConfigInput(),
+        resources: {
+          inventory: {
+            ...createConfigInput().resources.inventory,
+            relations: {
+              photos: {
+                table: 'photos',
+                foreignKey: 'listing_id',
+                referenceKey: 'id',
+                fields: { url: 'address', label: 'caption' },
+                ...relation,
+              },
+            },
+          },
+        },
+      });
+
+    it('rejects an imageUrlField that names the physical column instead of the alias', () => {
+      const result = parseRelation({ imageUrlField: 'address' });
+
+      expect(result.success).toBe(false);
+      const message = result.error?.issues[0]?.message ?? '';
+      expect(result.error?.issues[0]?.path).toEqual([
+        'resources',
+        'inventory',
+        'relations',
+        'photos',
+        'imageUrlField',
+      ]);
+      expect(message).toContain('"photos"');
+      expect(message).toContain('"address"');
+      expect(message).toContain('url, label');
+    });
+
+    it('rejects a flatten that names a missing alias', () => {
+      const result = parseRelation({ flatten: 'caption' });
+
+      expect(result.success).toBe(false);
+      expect(result.error?.issues[0]?.message).toContain('flatten "caption"');
+    });
+
+    it('accepts selectors that name an alias differing from its column', () => {
+      expect(parseRelation({ imageUrlField: 'url' }).success).toBe(true);
+      expect(parseRelation({ flatten: 'label' }).success).toBe(true);
+    });
+  });
+
   it('rejects one source code listed under two statuses once case and spacing are ignored', () => {
     const parseWith = (statusValues: Record<string, string[]>) =>
       connectorConfigSchema.safeParse({

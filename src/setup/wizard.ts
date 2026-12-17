@@ -491,14 +491,17 @@ export function getFieldMappingPrompt(
         ? 'Which column contains the images? (one URL or path, a PostgreSQL text array, or a JSON array of URLs or {"src": "..."} / {"url": "..."} objects; e.g. ["https://example.com/photo.jpg"]). Absolute http(s) URLs work directly. Site-relative paths such as "/uploads/car-123.jpg" and bare filenames such as "car-123.jpg" work when you enter the public site origin in Step 6a.'
         : `Which column contains the ${field}?`,
     choices,
+    // A saved fixed value wins over a newly suggested column; the column stays a choice.
     default:
-      suggestedColumn && columnNames.includes(suggestedColumn)
-        ? suggestedColumn
-        : (keepFixedValue || field === 'currency') && FIXED_VALUE_FIELDS.has(field)
-          ? FIXED_VALUE_FIELD_VALUE
-          : REQUIRED_FIELDS.includes(field)
-            ? requiredFallback
-            : UNMAPPED_FIELD_VALUE,
+      keepFixedValue && FIXED_VALUE_FIELDS.has(field)
+        ? FIXED_VALUE_FIELD_VALUE
+        : suggestedColumn && columnNames.includes(suggestedColumn)
+          ? suggestedColumn
+          : field === 'currency' && FIXED_VALUE_FIELDS.has(field)
+            ? FIXED_VALUE_FIELD_VALUE
+            : REQUIRED_FIELDS.includes(field)
+              ? requiredFallback
+              : UNMAPPED_FIELD_VALUE,
   };
 }
 

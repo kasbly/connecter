@@ -334,6 +334,16 @@ describe('getFieldMappingPrompt', () => {
     expect(getFieldMappingPrompt('category', ['id']).default).toBe(UNMAPPED_FIELD_VALUE);
   });
 
+  it('keeps a saved fixed currency as the default ahead of a newly suggested column', () => {
+    const prompt = getFieldMappingPrompt('currency', ['id', 'currency'], 'currency', true);
+
+    expect(prompt.default).toBe(FIXED_VALUE_FIELD_VALUE);
+    expect(prompt.choices).toContainEqual({ name: 'currency (suggested)', value: 'currency' });
+    expect(getFieldMappingPrompt('currency', ['id', 'currency'], 'currency').default).toBe(
+      'currency',
+    );
+  });
+
   it('defaults a first-run currency with no matching column to the fixed-value choice', () => {
     const prompt = getFieldMappingPrompt('currency', ['sku', 'title', 'price']);
 
