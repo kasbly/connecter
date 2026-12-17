@@ -1067,6 +1067,76 @@ describe('inventory routes', () => {
     await app.close();
   });
 
+  it('GET /inventory closes the pager at the last reachable page and reports the browse window (#42797)', async () => {
+    const pageSize = 20;
+    const buildApp = (totalRows: number) => {
+      const query = vi.fn().mockImplementation((_table, _conditions, pagination) => {
+        const offset = pagination.rawOffset ?? (pagination.page - 1) * pagination.pageSize;
+        const countLimit = Math.max(1000, offset + pagination.pageSize + 1);
+        const counted = Math.min(totalRows, countLimit);
+        const count = Math.max(0, Math.min(pagination.pageSize, totalRows - offset));
+        return Promise.resolve({
+          rows: Array.from({ length: count }, (_, i) => ({
+            id: String(offset + i + 1),
+            name: `Row ${offset + i + 1}`,
+            price: 9.99,
+            updatedAt: '2026-01-01T00:00:00Z',
+          })),
+          total: pagination.skipCount ? 0 : counted,
+          totalIsCapped: pagination.skipCount
+            ? false
+            : counted >= countLimit && counted < totalRows,
+        });
+      });
+      const app = Fastify();
+      registerInventoryRoutes(app, {
+        dbAdapter: createMockDbAdapter({ query }),
+        resourceConfig: testConfig,
+      });
+      return app;
+    };
+    type PageBody = {
+      items: unknown[];
+      total: number;
+      totalIsCapped: boolean;
+      totalPages: number;
+      listingWindowLimit?: number;
+    };
+    const getPage = async (app: ReturnType<typeof Fastify>, page: number) => {
+      const response = await app.inject({
+        method: 'GET',
+        url: `/inventory?page=${page}&pageSize=${pageSize}`,
+      });
+      return { status: response.statusCode, body: response.json() as PageBody };
+    };
+
+    // More matches than the browse window: page 5001 (offset 100,000) is the
+    // last the bounded offset allows, so it must not advertise page 5002.
+    const large = buildApp(100_105);
+    const preceding = await getPage(large, 5000);
+    expect(preceding.status).toBe(200);
+    expect(preceding.body.totalPages).toBeGreaterThanOrEqual(5001);
+    expect(preceding.body.listingWindowLimit).toBeUndefined();
+
+    const last = await getPage(large, 5001);
+    expect(last.status).toBe(200);
+    expect(last.body.items).toHaveLength(pageSize);
+    expect(last.body.totalPages).toBe(5001);
+    expect(last.body.listingWindowLimit).toBe(100_020);
+    expect(last.body.total).toBeGreaterThan(100_020);
+    await large.close();
+
+    // Catalogue ends exactly at the window: exhausted, not truncated.
+    const exact = buildApp(100_020);
+    const exhausted = await getPage(exact, 5001);
+    expect(exhausted.status).toBe(200);
+    expect(exhausted.body.items).toHaveLength(pageSize);
+    expect(exhausted.body.totalPages).toBe(5001);
+    expect(exhausted.body.totalIsCapped).toBe(false);
+    expect(exhausted.body.listingWindowLimit).toBeUndefined();
+    await exact.close();
+  });
+
   it('GET /inventory does not serve an empty page mid-result-set when a withheld run exceeds the backfill budget (#28743)', async () => {
     // 50 listings, newest-first. Raw offsets 5-29 (25 rows, ids 45-21) fail
     // the wire contract — a run bigger than the (MAX_BACKFILL_FETCHES + 1) *

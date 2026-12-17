@@ -9,6 +9,7 @@ import type {
 } from '../db/adapter.interface.js';
 import {
   buildQuery,
+  MAX_PAGE_OFFSET,
   QueryValidationError,
   splitConditions,
   type RawQueryParams,
@@ -402,6 +403,17 @@ export function registerInventoryRoutes(app: FastifyInstance, deps: InventoryDep
         pageSize: pagination.pageSize,
       });
 
+      // The bounded offset (MAX_PAGE_OFFSET) makes the next page unreachable
+      // once `page * pageSize` passes it, yet the capped count still advertises
+      // that page (#42797). On that last reachable page, close the pager and
+      // report the browse window - only when matches remain beyond it, so an
+      // exhausted catalogue is not mistaken for a truncated one.
+      const nextPageUnreachable = pagination.page * pagination.pageSize > MAX_PAGE_OFFSET;
+      const listingWindowLimit =
+        nextPageUnreachable && totalPages > pagination.page
+          ? pagination.page * pagination.pageSize
+          : undefined;
+
       const result = {
         items,
         total: servableTotal,
@@ -410,7 +422,8 @@ export function registerInventoryRoutes(app: FastifyInstance, deps: InventoryDep
         totalIsCapped: totalIsCapped === true,
         page: pagination.page,
         pageSize: pagination.pageSize,
-        totalPages,
+        totalPages: listingWindowLimit === undefined ? totalPages : pagination.page,
+        ...(listingWindowLimit === undefined ? {} : { listingWindowLimit }),
         ...(ignoredFilters.length > 0 ? { ignoredFilters } : {}),
       };
 
