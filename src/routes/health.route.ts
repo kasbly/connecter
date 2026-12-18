@@ -749,6 +749,9 @@ export function createResourceHealthCheck(
   resourceConfig: InventoryResourceConfig,
 ): ResourceHealthCheck {
   let cachedResourceHealth: ResourceHealth | undefined;
+  // Monotonic (`performance.now()`), not wall time: a backward clock correction
+  // would make a wall-clock age negative and pin a failed probe in the cache
+  // until the wall clock caught up.
   let cachedResourceHealthAt = 0;
   let resourceProbeInFlight: Promise<ResourceHealth> | undefined;
 
@@ -757,7 +760,7 @@ export function createResourceHealthCheck(
       const cacheTtl = cachedResourceHealth.ok
         ? RESOURCE_PROBE_TTL_MS
         : RESOURCE_PROBE_FAILURE_TTL_MS;
-      if (Date.now() - cachedResourceHealthAt < cacheTtl) {
+      if (performance.now() - cachedResourceHealthAt < cacheTtl) {
         return cachedResourceHealth;
       }
     }
@@ -789,7 +792,7 @@ export function createResourceHealthCheck(
         }))
         .then((health) => {
           cachedResourceHealth = health;
-          cachedResourceHealthAt = Date.now();
+          cachedResourceHealthAt = performance.now();
           return health;
         })
         .finally(() => {

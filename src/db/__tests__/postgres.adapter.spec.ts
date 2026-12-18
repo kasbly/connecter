@@ -8,6 +8,7 @@ import {
   resolveCountLimit,
   DEFAULT_COUNT_LIMIT,
   RELATION_ROWS_PER_PARENT_LIMIT,
+  parseDateAsUtcMidnight,
   parseZoneLessTimestampAsUtc,
 } from '../postgres.adapter.js';
 import type { QueryCondition, SortOptions } from '../adapter.interface.js';
@@ -1520,6 +1521,55 @@ describe('PostgresAdapter list count (#17420)', () => {
       ).toEqual(['2', '3']);
     });
   });
+
+  it('registers the UTC-midnight parser for PostgreSQL DATE (#42995)', () => {
+    expect(pg.types.getTypeParser(pg.types.builtins.DATE, 'text')).toBe(parseDateAsUtcMidnight);
+  });
+
+  it.each(['Europe/Berlin', 'Asia/Riyadh', 'America/New_York', 'UTC'] as const)(
+    'publishes a DATE updatedAt at UTC midnight and honours cutoffs around it under TZ=%s (#42995)',
+    (timeZone) => {
+      withProcessTimeZone(timeZone, () => {
+        expect(parseDateAsUtcMidnight('2026-12-10')).toEqual(new Date('2026-12-10T00:00:00.000Z'));
+        expect(parseDateAsUtcMidnight('infinity')).toBe(Number.POSITIVE_INFINITY);
+        expect(parseDateAsUtcMidnight('-infinity')).toBe(Number.NEGATIVE_INFINITY);
+
+        const row = {
+          id: '1',
+          title: 'Dated',
+          price: 10,
+          updatedAt: parseDateAsUtcMidnight('2026-12-10'),
+        };
+        const resource = {
+          table: 'Car',
+          idColumn: 'id',
+          updatedAtColumn: 'updatedAt',
+          fields: { title: 'title', price: 'price' },
+        } satisfies InventoryResourceConfig;
+        // List and detail share the mapper, so both publish the same instant.
+        const listed = mapRowToInventoryItem(row, resource, new Map());
+        const detail = mapRowToInventoryItem({ ...row }, resource, new Map());
+        expect(listed.updatedAt).toBe('2026-12-10T00:00:00.000Z');
+        expect(detail.updatedAt).toBe(listed.updatedAt);
+
+        // The SQL cutoff compares the DATE at UTC midnight (`>=`), so the row
+        // is returned only when the checkpoint is at or before that instant,
+        // and never with a published timestamp earlier than the checkpoint.
+        const cases = [
+          ['2026-12-09T23:59:59.999Z', true],
+          ['2026-12-10T00:00:00.000Z', true],
+          ['2026-12-10T00:00:00.001Z', false],
+        ] as const;
+        for (const [cutoff, returned] of cases) {
+          const cutoffMs = Date.parse(cutoff);
+          const published = Date.parse(listed.updatedAt ?? '');
+          expect(published >= cutoffMs).toBe(returned);
+          const { conditions } = buildQuery({ updatedSince: cutoff }, resource);
+          expect(conditions.some((c) => c.value === cutoff)).toBe(true);
+        }
+      });
+    },
+  );
 
   it("keeps an exact-midnight updatedSince bound so that day's DATE listing is included (#38180)", async () => {
     const { conditions } = buildQuery(

@@ -26,6 +26,10 @@ const parseTimestampInProcessTimeZone = pg.types.getTypeParser(
   'text',
 ) as (value: string) => unknown;
 
+const parseDateInProcessTimeZone = pg.types.getTypeParser(pg.types.builtins.DATE, 'text') as (
+  value: string,
+) => unknown;
+
 /**
  * PostgreSQL `timestamp without time zone` stores a clock, not an instant.
  * The pinned `pg` parser reads that clock in the Node process time zone, so
@@ -41,6 +45,20 @@ export function parseZoneLessTimestampAsUtc(value: string): unknown {
 }
 
 pg.types.setTypeParser(pg.types.builtins.TIMESTAMP, parseZoneLessTimestampAsUtc);
+
+/**
+ * A PostgreSQL DATE is a calendar day, not an instant. The pinned `pg` parser
+ * builds it at process-local midnight, so under `TZ=Europe/Berlin` a row dated
+ * 2026-12-10 published `2026-12-09T23:00:00.000Z` while the cutoff in
+ * {@link PostgresAdapter.query} compares it at UTC midnight. Parse it at UTC
+ * midnight so the wire `updatedAt` matches the SQL cutoff (#38180, #40408).
+ * Special values (`infinity` / `-infinity`) pass through unchanged.
+ */
+export function parseDateAsUtcMidnight(value: string): unknown {
+  return parseDateInProcessTimeZone(value.replace(/^(\d+-\d{2}-\d{2})/, '$1 00:00:00+00'));
+}
+
+pg.types.setTypeParser(pg.types.builtins.DATE, parseDateAsUtcMidnight);
 
 /**
  * Matches a bare SQL identifier (`price`, `updatedAt`) or a single double-quoted

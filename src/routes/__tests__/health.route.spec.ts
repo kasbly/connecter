@@ -461,8 +461,8 @@ describe('health route', () => {
     );
     dbAdapter.probeSearchableColumns = probeSearchableColumns;
     registerHealthRoute(app, dbAdapter, createResourceHealthCheck(dbAdapter, resource));
-    const nowSpy = vi.spyOn(Date, 'now');
-    let now = 1_700_000_000_000;
+    const nowSpy = vi.spyOn(performance, 'now');
+    let now = 1_000;
     const refresh = async () => {
       now += 31_000;
       nowSpy.mockReturnValue(now);
@@ -1295,8 +1295,8 @@ describe('health route', () => {
     } as unknown as DatabaseAdapter;
     registerHealthRoute(app, dbAdapter, createResourceHealthCheck(dbAdapter, inventoryResource));
 
-    const nowSpy = vi.spyOn(Date, 'now');
-    const start = 1_700_000_000_000;
+    const nowSpy = vi.spyOn(performance, 'now');
+    const start = 1_000;
     try {
       nowSpy.mockReturnValue(start);
       await app.inject({ method: 'GET', url: '/health' });
@@ -1531,6 +1531,55 @@ describe('health route', () => {
       expect(response.json()).toMatchObject({ version: '1.0.0' });
       await app.close();
     });
+  });
+
+  it('re-probes a failed result after one monotonic second even when the wall clock steps back', async () => {
+    let monotonicMs = 10_000;
+    let wallMs = 1_700_000_000_000;
+    vi.spyOn(performance, 'now').mockImplementation(() => monotonicMs);
+    vi.spyOn(Date, 'now').mockImplementation(() => wallMs);
+    try {
+      const dbAdapter: DatabaseAdapter = {
+        healthCheck: vi.fn().mockResolvedValue(true),
+        query: vi
+          .fn()
+          .mockRejectedValueOnce(
+            Object.assign(new Error('canceling statement due to statement timeout'), {
+              code: '57014',
+            }),
+          )
+          .mockResolvedValue({ rows: [{ id: '1', title: 'Chair', price: 50 }], total: 1 }),
+      } as unknown as DatabaseAdapter;
+      const check = createResourceHealthCheck(dbAdapter, inventoryResource);
+
+      const failed = await check();
+      expect(failed.ok).toBe(false);
+      const probeQueries = vi.mocked(dbAdapter.query).mock.calls.length;
+
+      // The wall clock is corrected five minutes backward; 500 ms of monotonic
+      // time is still inside the failure TTL, so the failure stays cached.
+      wallMs -= 300_000;
+      monotonicMs += 500;
+      expect(await check()).toBe(failed);
+      expect(dbAdapter.query).toHaveBeenCalledTimes(probeQueries);
+
+      // After one monotonic second the probe retries and sees the repaired row,
+      // regardless of where the wall clock sits.
+      monotonicMs += 501;
+      const [first, second] = await Promise.all([check(), check()]);
+      expect(first.ok).toBe(true);
+      expect(second).toBe(first);
+      const retryQueries = vi.mocked(dbAdapter.query).mock.calls.length;
+      expect(retryQueries).toBeGreaterThan(probeQueries);
+
+      // Single in-flight probe: the concurrent callers shared one retry, and the
+      // success is now cached for its own (longer) TTL.
+      monotonicMs += 5_000;
+      expect(await check()).toBe(first);
+      expect(dbAdapter.query).toHaveBeenCalledTimes(retryQueries);
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   // #26697: `/health` has no API key, so it must stay a bare liveness verdict
