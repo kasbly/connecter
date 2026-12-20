@@ -1608,7 +1608,7 @@ export async function runWizard(): Promise<void> {
         checked: getSearchableColumnDefault(
           name,
           quoteIfNeeded(name),
-          existingConfig?.resources.inventory.searchableColumns,
+          sameTable ? existingInventory.searchableColumns : undefined,
           suggestedSearchNames.has(name) ||
             name === mappedTitleColumn ||
             name === mappedCategoryColumn ||
@@ -1650,9 +1650,7 @@ export async function runWizard(): Promise<void> {
         value: f.filterName,
         checked:
           (f.filterName === 'status' && Boolean(fieldMappings.status)) ||
-          (existingConfig
-            ? Boolean(existingConfig.resources.inventory.filterableColumns?.[f.filterName])
-            : true),
+          (sameTable ? Boolean(existingInventory.filterableColumns?.[f.filterName]) : true),
       })),
     });
     const selectedNames = new Set(filterChoiceNames);
@@ -1685,7 +1683,7 @@ export async function runWizard(): Promise<void> {
     detectedClauseKeys.add(normalizeFilterClause(publishedFilterExpression));
     const usePublished = await confirm({
       message: `Only expose published items? (detected column: ${publishedFilter.column})`,
-      default: existingConfig === undefined || existingHasClause(publishedFilterExpression),
+      default: !sameTable || existingHasClause(publishedFilterExpression),
     });
     if (usePublished) {
       baseFilterParts.push(publishedFilterExpression);
@@ -1717,9 +1715,7 @@ export async function runWizard(): Promise<void> {
     detectedClauseKeys.add(normalizeFilterClause(`${quoteIfNeeded(softDeleteColumn)} IS NULL`));
     const excludeDeleted = await confirm({
       message: `Exclude soft-deleted items? (detected column: ${softDeleteColumn})`,
-      default:
-        existingConfig === undefined ||
-        existingHasClause(`${quoteIfNeeded(softDeleteColumn)} IS NULL`),
+      default: !sameTable || existingHasClause(`${quoteIfNeeded(softDeleteColumn)} IS NULL`),
     });
     if (excludeDeleted) {
       baseFilterParts.push(`${quoteIfNeeded(softDeleteColumn)} IS NULL`);

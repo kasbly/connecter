@@ -224,9 +224,37 @@ export function resolveCountLimit(
   return Math.max(countLimit, offset + pagination.pageSize + 1);
 }
 
+/**
+ * How long the client waits past `statementTimeoutMs` before it gives up on a
+ * reply. The server enforces `statement_timeout` and answers with SQLSTATE
+ * 57014, so the client deadline only fires when that answer never arrives (a
+ * host that lost power or failed over mid-query, a firewall or NAT that dropped
+ * the connection's state). Without it the awaiting request, and every probe
+ * caller that joined it, waits forever (#43246).
+ */
+export const QUERY_DEADLINE_GRACE_MS = 1_000;
+
+/** Idle time before the first TCP keepalive probe, so a silently dead peer is noticed. */
+const TCP_KEEPALIVE_INITIAL_DELAY_MS = 10_000;
+
+/** The error `pg` raises when `query_timeout` elapses before a reply. */
+export function isClientQueryDeadlineError(error: unknown): boolean {
+  // knex prefixes the SQL (`SELECT 1 - Query read timeout`), so match the tail.
+  return error instanceof Error && /Query read timeout$/.test(error.message);
+}
+
+interface PooledConnection {
+  __knexUid?: string;
+  __knex__disposed?: unknown;
+  connection?: { stream?: { destroy: () => void } };
+  on?: (event: 'end', listener: () => void) => unknown;
+}
+
 export class PostgresAdapter implements DatabaseAdapter {
   private db: Knex | null = null;
   private readonly config: DatabaseConfig;
+  /** Pool connections by knex uid, so a timed-out query can find its connection. */
+  private readonly pooledConnections = new Map<string, PooledConnection>();
 
   constructor(config: DatabaseConfig) {
     this.config = config;
@@ -247,14 +275,23 @@ export class PostgresAdapter implements DatabaseAdapter {
               ...(this.config.sslCa ? { ca: this.config.sslCa } : {}),
             }
           : false,
+        // A reply that never arrives would otherwise leave the caller waiting
+        // forever; `discardTimedOutConnection` keeps the stalled connection out
+        // of the pool afterwards (#43246).
+        query_timeout: this.config.statementTimeoutMs + QUERY_DEADLINE_GRACE_MS,
+        keepAlive: true,
+        keepAliveInitialDelayMillis: TCP_KEEPALIVE_INITIAL_DELAY_MS,
       },
       pool: {
         min: this.config.pool.min,
         max: this.config.pool.max,
         afterCreate: (
-          conn: { query: (sql: string, cb: (err: unknown) => void) => void },
+          conn: PooledConnection & {
+            query: (sql: string, cb: (err: unknown) => void) => void;
+          },
           done: (err: unknown) => void,
         ) => {
+          this.trackConnection(conn);
           conn.query('SET default_transaction_read_only = ON', (err) => {
             if (err) {
               done(err);
@@ -266,15 +303,40 @@ export class PostgresAdapter implements DatabaseAdapter {
       },
     });
 
+    this.db.on('query-error', (error: unknown, query: { __knexUid?: string }) => {
+      if (isClientQueryDeadlineError(error)) this.discardTimedOutConnection(query.__knexUid);
+    });
+
     // Warm up the connection pool — create all min connections in parallel
     // so they're ready for the first request
     await Promise.all(Array.from({ length: this.config.pool.min }, () => this.db!.raw('SELECT 1')));
+  }
+
+  private trackConnection(conn: PooledConnection): void {
+    const uid = conn.__knexUid;
+    if (uid === undefined) return;
+    this.pooledConnections.set(uid, conn);
+    conn.on?.('end', () => this.pooledConnections.delete(uid));
+  }
+
+  /**
+   * After a client-side deadline the connection may still be waiting on a reply
+   * that will never come, so it must not serve the next request. Marking it
+   * disposed makes the pool validate it out on the next borrow; destroying its
+   * socket keeps the pool's own `end()` from waiting on the dead peer.
+   */
+  private discardTimedOutConnection(uid: string | undefined): void {
+    const conn = uid === undefined ? undefined : this.pooledConnections.get(uid);
+    if (!conn) return;
+    conn.__knex__disposed = 'Query read timeout';
+    conn.connection?.stream?.destroy();
   }
 
   async disconnect(): Promise<void> {
     if (this.db) {
       await this.db.destroy();
       this.db = null;
+      this.pooledConnections.clear();
     }
   }
 

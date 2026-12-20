@@ -1426,6 +1426,8 @@ describe('health route', () => {
   it.each([
     new Error('Connection terminated unexpectedly'),
     Object.assign(new Error('pool exhausted'), { name: 'KnexTimeoutError' }),
+    // The client-side deadline for a reply that never arrives (#43246).
+    new Error('select "id" from "inventory" limit ? - Query read timeout'),
   ])('reports uncoded transient probe failures as "transient" (#31857)', async (probeError) => {
     const app = Fastify();
     const dbAdapter: DatabaseAdapter = {
@@ -1441,6 +1443,40 @@ describe('health route', () => {
       database: 'connected',
       resources: 'transient',
     });
+    await app.close();
+  });
+
+  // #43246: a database reply that never arrives used to leave the shared probe
+  // promise pending, so every endpoint hung. The adapter now rejects it after a
+  // client-side deadline; the probe must settle as transient and the next
+  // request, once the short failure window passes, must re-probe and recover.
+  it('answers 503 for a probe whose reply never came, then recovers on the next probe (#43246)', async () => {
+    const app = Fastify();
+    const deadlineError = new Error('select 1 - Query read timeout');
+    const query = vi
+      .fn()
+      .mockRejectedValueOnce(deadlineError)
+      .mockResolvedValue({ rows: [], total: 0 });
+    const dbAdapter = {
+      healthCheck: vi.fn().mockResolvedValue(true),
+      query,
+    } as unknown as DatabaseAdapter;
+    registerHealthRoute(app, dbAdapter, createResourceHealthCheck(dbAdapter, inventoryResource));
+
+    const nowSpy = vi.spyOn(performance, 'now');
+    try {
+      nowSpy.mockReturnValue(1_000);
+      const failed = await app.inject({ method: 'GET', url: '/diagnostics' });
+      expect(failed.statusCode).toBe(503);
+      expect(failed.json()).toMatchObject({ database: 'connected', resources: 'transient' });
+
+      nowSpy.mockReturnValue(5_000);
+      const recovered = await app.inject({ method: 'GET', url: '/diagnostics' });
+      expect(recovered.statusCode).toBe(200);
+      expect(recovered.json()).toMatchObject({ resources: 'ok' });
+    } finally {
+      nowSpy.mockRestore();
+    }
     await app.close();
   });
 

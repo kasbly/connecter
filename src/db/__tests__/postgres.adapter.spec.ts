@@ -10,6 +10,8 @@ import {
   RELATION_ROWS_PER_PARENT_LIMIT,
   parseDateAsUtcMidnight,
   parseZoneLessTimestampAsUtc,
+  QUERY_DEADLINE_GRACE_MS,
+  isClientQueryDeadlineError,
 } from '../postgres.adapter.js';
 import type { QueryCondition, SortOptions } from '../adapter.interface.js';
 import { buildQuery } from '../../mapping/query-builder.js';
@@ -38,13 +40,15 @@ function foldedStatusPredicate(
   return `${statusValueCaseFoldSql(`btrim(${column}::text, ${STATUS_BTRIM_CHARS_SQL})`)} ${operator} (${placeholders})`;
 }
 
-const { knexMock, rawMock } = vi.hoisted(() => {
+const { knexMock, rawMock, onMock } = vi.hoisted(() => {
   const rawMock = vi.fn().mockResolvedValue(undefined);
+  const onMock = vi.fn();
   const knexMock = vi.fn(() => ({
     raw: rawMock,
+    on: onMock,
     destroy: vi.fn().mockResolvedValue(undefined),
   }));
-  return { knexMock, rawMock };
+  return { knexMock, rawMock, onMock };
 });
 
 vi.mock('knex', () => ({ default: knexMock }));
@@ -527,6 +531,91 @@ describe('PostgresAdapter statement timeout', () => {
     );
     expect(query).toHaveBeenNthCalledWith(2, 'SET statement_timeout = 2500', done);
     expect(done).toHaveBeenCalledWith(null);
+  });
+});
+
+// #43246: `statement_timeout` is enforced by the server, so a reply that never
+// arrives (host lost power mid-query, NAT state dropped) hung every caller.
+describe('PostgresAdapter client-side query deadline (#43246)', () => {
+  type AfterCreate = (connection: Record<string, unknown>, done: (error: unknown) => void) => void;
+
+  beforeEach(() => {
+    knexMock.mockClear();
+    rawMock.mockClear();
+    onMock.mockClear();
+  });
+
+  async function connectAdapter() {
+    await new PostgresAdapter(createDatabaseConfig({ statementTimeoutMs: 2_500 })).connect();
+    const knexConfig = Reflect.get(knexMock.mock.calls[0] ?? [], 0) as {
+      connection: Record<string, unknown>;
+      pool: { afterCreate: AfterCreate };
+    };
+    const queryError = onMock.mock.calls.find(([event]) => event === 'query-error')?.[1] as (
+      error: unknown,
+      query: { __knexUid?: string },
+    ) => void;
+    return { knexConfig, queryError };
+  }
+
+  function createPooledConnection(uid: string) {
+    const destroy = vi.fn();
+    const connection: Record<string, unknown> = {
+      __knexUid: uid,
+      query: (_sql: string, callback: (error: unknown) => void) => callback(null),
+      on: vi.fn(),
+      connection: { stream: { destroy } },
+    };
+    return { connection, destroy };
+  }
+
+  it('gives every query a deadline just above statement_timeout and enables TCP keepalive', async () => {
+    const { knexConfig } = await connectAdapter();
+
+    expect(knexConfig.connection).toMatchObject({
+      query_timeout: 2_500 + QUERY_DEADLINE_GRACE_MS,
+      keepAlive: true,
+    });
+    expect(QUERY_DEADLINE_GRACE_MS).toBeGreaterThan(0);
+  });
+
+  it('discards the connection whose query hit the client deadline instead of pooling it', async () => {
+    const { knexConfig, queryError } = await connectAdapter();
+    const stalled = createPooledConnection('uid-stalled');
+    const healthy = createPooledConnection('uid-healthy');
+    knexConfig.pool.afterCreate(stalled.connection, vi.fn());
+    knexConfig.pool.afterCreate(healthy.connection, vi.fn());
+
+    queryError(new Error('select 1 - Query read timeout'), { __knexUid: 'uid-stalled' });
+
+    // Knex's pool validation drops a connection flagged `__knex__disposed`.
+    expect(stalled.connection.__knex__disposed).toBeTruthy();
+    expect(stalled.destroy).toHaveBeenCalledTimes(1);
+    expect(healthy.connection.__knex__disposed).toBeUndefined();
+    expect(healthy.destroy).not.toHaveBeenCalled();
+  });
+
+  it('keeps the connection after an ordinary query error', async () => {
+    const { knexConfig, queryError } = await connectAdapter();
+    const conn = createPooledConnection('uid-1');
+    knexConfig.pool.afterCreate(conn.connection, vi.fn());
+
+    queryError(
+      Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }),
+      {
+        __knexUid: 'uid-1',
+      },
+    );
+
+    expect(conn.connection.__knex__disposed).toBeUndefined();
+    expect(conn.destroy).not.toHaveBeenCalled();
+  });
+
+  it('recognises the pg read-timeout error through knex message prefixing', () => {
+    expect(isClientQueryDeadlineError(new Error('select 1 - Query read timeout'))).toBe(true);
+    expect(isClientQueryDeadlineError(new Error('Query read timeout'))).toBe(true);
+    expect(isClientQueryDeadlineError(new Error('read ECONNRESET'))).toBe(false);
+    expect(isClientQueryDeadlineError('Query read timeout')).toBe(false);
   });
 });
 

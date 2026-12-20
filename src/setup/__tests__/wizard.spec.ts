@@ -4781,6 +4781,7 @@ describe('runWizard', () => {
         foreignKeys?: Awaited<ReturnType<typeof introspectDatabase>>['result']['foreignKeys'];
         imageTypes?: string[];
         extraSchemaTables?: Record<string, IntrospectedTable[] | 'inaccessible'>;
+        acceptSearchAndFilterDefaults?: boolean;
       } = {},
     ) => {
       const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
@@ -4867,7 +4868,24 @@ describe('runWizard', () => {
         if (message.startsWith('Which \"type\"') && options.imageTypes) {
           return Promise.resolve(options.imageTypes);
         }
+        if (
+          options.acceptSearchAndFilterDefaults &&
+          message.startsWith('Which columns should be searchable')
+        ) {
+          return Promise.resolve(
+            choices
+              .filter((choice: { checked?: boolean }) => choice.checked)
+              .map((choice: { value: string }) => choice.value),
+          );
+        }
         if (message.startsWith('Which filters should be available')) {
+          if (options.acceptSearchAndFilterDefaults) {
+            return Promise.resolve(
+              choices
+                .filter((choice: { checked?: boolean }) => choice.checked)
+                .map((choice: { value: string }) => choice.value),
+            );
+          }
           return Promise.resolve(['minPrice', 'maxPrice', 'currency']);
         }
         if (message.startsWith('Select columns from') || message.startsWith('Which "')) {
@@ -4925,6 +4943,7 @@ describe('runWizard', () => {
           baseFilter: config.resources.inventory.baseFilter,
           attributes: config.resources.inventory.attributes,
           filterableColumns: config.resources.inventory.filterableColumns,
+          searchableColumns: config.resources.inventory.searchableColumns,
           relations: config.resources.inventory.relations,
           logs: consoleLog.mock.calls.map((call) => String(call[0])),
         };
@@ -4967,6 +4986,58 @@ describe('runWizard', () => {
         }),
       );
       expect(baseFilter).toBeUndefined();
+    });
+
+    describe('safety defaults when the rerun picks another table (#43245)', () => {
+      const catalogColumns = [
+        { name: 'is_active', type: 'boolean' },
+        { name: 'deleted_at', type: 'timestamp' },
+        { name: 'category', type: 'text' },
+        { name: 'sku', type: 'text' },
+      ];
+      // What the previous table's setup saved: no published or soft-delete
+      // clause, one search column and one filter.
+      const previousTableYaml = [
+        '    searchableColumns:',
+        '      - sku',
+        '    filterableColumns:',
+        '      minPrice: { column: price, type: gte }',
+      ];
+
+      it('uses the first-run defaults for a table that differs from the saved one', async () => {
+        const { baseFilter, searchableColumns, filterableColumns } = await rerunWithBaseFilter(
+          '"stock" > 0',
+          catalogColumns,
+          undefined,
+          {
+            configTable: 'vehicles',
+            extraYaml: previousTableYaml,
+            acceptSearchAndFilterDefaults: true,
+          },
+        );
+
+        expect(baseFilter).toBe('"is_active" = true AND "deleted_at" IS NULL');
+        expect(searchableColumns).toEqual(
+          expect.arrayContaining(['"title"', '"description"', '"category"', '"sku"']),
+        );
+        // The saved list held only minPrice; the new table starts with every filter on.
+        expect(Object.keys(filterableColumns ?? {})).toEqual(
+          expect.arrayContaining(['minPrice', 'maxPrice', 'currency']),
+        );
+      });
+
+      it('keeps the saved answers, including a deliberate No, on the same table', async () => {
+        const { baseFilter, searchableColumns, filterableColumns } = await rerunWithBaseFilter(
+          '',
+          catalogColumns,
+          undefined,
+          { extraYaml: previousTableYaml, acceptSearchAndFilterDefaults: true },
+        );
+
+        expect(baseFilter).toBeUndefined();
+        expect(searchableColumns).toEqual(['"sku"']);
+        expect(filterableColumns).toEqual({ minPrice: { column: '"price"', type: 'gte' } });
+      });
     });
 
     it('keeps the hand-written filter on a table with no published, stock or soft-delete column', async () => {

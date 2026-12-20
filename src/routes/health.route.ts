@@ -124,7 +124,7 @@ export function isTransientProbeError(error: unknown): boolean {
       (typeof code === 'string' && TRANSIENT_PROBE_ERROR_CODES.has(code)) ||
       name === 'KnexTimeoutError' ||
       name === 'TimeoutError' ||
-      (typeof message === 'string' && /connection terminated/i.test(message))
+      (typeof message === 'string' && /connection terminated|query read timeout/i.test(message))
     ) {
       return true;
     }
