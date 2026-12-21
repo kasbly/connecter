@@ -1369,10 +1369,16 @@ export async function runWizard(): Promise<void> {
     // Numeric columns always need units. Text columns only do when the sample
     // is Unix-epoch digits (or a previous answer already stored units), so ISO
     // date strings keep the instant comparison and omit `updatedAtEpoch`.
-    if (numericUpdatedAt || sample !== undefined || existingInventory?.updatedAtEpoch) {
-      updatedAtEpoch = await select(
-        getUpdatedAtEpochPrompt(sample, existingInventory?.updatedAtEpoch),
-      );
+    // Saved units only carry over for the same table and last-updated column,
+    // like `sameStatusColumn` below: they say nothing about a different column.
+    const savedUpdatedAtEpoch =
+      sameTable &&
+      getExistingMappingSelection(existingInventory.updatedAtColumn, [updatedAtColumn]) ===
+        updatedAtColumn
+        ? existingInventory.updatedAtEpoch
+        : undefined;
+    if (numericUpdatedAt || sample !== undefined || savedUpdatedAtEpoch) {
+      updatedAtEpoch = await select(getUpdatedAtEpochPrompt(sample, savedUpdatedAtEpoch));
     }
   }
   const allColumnNames = selectedTable.columns.map((c) => c.name);

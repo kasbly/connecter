@@ -6887,6 +6887,95 @@ describe('runWizard', () => {
     }
   });
 
+  it.each([
+    { label: 'a different column', table: 'available_products', column: 'modified_at' },
+    { label: 'another table', table: 'other_products', column: 'updated_at' },
+  ])('drops saved epoch units on a rerun with $label holding ISO text', async (rerun) => {
+    const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
+    const previousDirectory = process.cwd();
+    const db = mockWizardProbeFailureSetup('available_products', '5432', 's');
+    const isoProducts = {
+      name: rerun.table,
+      kind: 'view' as const,
+      rowCount: 40,
+      columns: [
+        { name: 'sku', type: 'text', nullable: false, isPrimaryKey: false },
+        { name: 'title', type: 'text', nullable: false, isPrimaryKey: false },
+        { name: 'price', type: 'numeric', nullable: false, isPrimaryKey: false },
+        { name: 'currency', type: 'varchar', nullable: false, isPrimaryKey: false },
+        { name: rerun.column, type: 'text', nullable: true, isPrimaryKey: false },
+      ],
+    };
+    try {
+      process.chdir(directory);
+      await runWizard();
+      expect(
+        loadExistingSetupConfig(join(directory, 'connector.config.yml'), join(directory, '.env'))
+          .resources.inventory.updatedAtEpoch,
+      ).toBe('s');
+
+      db.raw.mockReset();
+      db.raw.mockResolvedValue({ rows: [{ value: '2026-03-31T23:33:20.000Z' }] });
+      vi.mocked(introspectDatabase).mockResolvedValueOnce({
+        db: db as never,
+        result: { tables: [isoProducts], foreignKeys: [] },
+        retriedWithTls: false,
+      });
+      promptMocks.select.mockClear();
+      promptMocks.select.mockImplementationOnce(() => Promise.resolve('postgres'));
+      promptMocks.select.mockImplementationOnce(() => Promise.resolve(rerun.table));
+      promptMocks.select.mockImplementationOnce(() => Promise.resolve('sku'));
+      promptMocks.select.mockImplementationOnce(() => Promise.resolve(rerun.column));
+      for (const answer of [
+        'title',
+        'price',
+        'currency',
+        '\0unmapped',
+        '\0unmapped',
+        '\0unmapped',
+        '\0unmapped',
+      ]) {
+        promptMocks.select.mockImplementationOnce(() => Promise.resolve(answer));
+      }
+      promptMocks.select.mockImplementationOnce(() => Promise.resolve('\0unmapped'));
+      promptMocks.select.mockImplementationOnce(() => Promise.resolve('bundled'));
+      for (const answer of [
+        'database.example.com',
+        '5432',
+        'catalog',
+        'reader',
+        'merchant_data',
+        'connector.merchant.example',
+      ]) {
+        promptMocks.input.mockImplementationOnce(() => Promise.resolve(answer));
+      }
+      await runWizard();
+
+      const { inventory } = loadExistingSetupConfig(
+        join(directory, 'connector.config.yml'),
+        join(directory, '.env'),
+      ).resources;
+      expect(inventory.table).toBe(rerun.table);
+      expect(inventory.updatedAtColumn).toBe(`"${rerun.column}"`);
+      expect(inventory.updatedAtEpoch).toBeUndefined();
+      expect(
+        promptMocks.select.mock.calls
+          .map((call) => call[0] as { message: string })
+          .some((prompt) => prompt.message.startsWith('Which Unix timestamp units')),
+      ).toBe(false);
+      expect(
+        buildQuery({ updatedSince: '2026-03-01T00:00:00Z' }, inventory).conditions,
+      ).toContainEqual({
+        column: `"${rerun.column}"`,
+        operator: '>=',
+        value: '2026-03-01T00:00:00.000Z',
+      });
+    } finally {
+      process.chdir(previousDirectory);
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('refuses a non-unique composite-key component before saving configuration', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
     const previousDirectory = process.cwd();
