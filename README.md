@@ -28,7 +28,7 @@ npm ci
 npm run setup
 ```
 
-The wizard connects to your database, introspects tables/columns/foreign keys, and auto-generates `connector.config.yml` + `.env` with sensible defaults. It also asks which reverse proxy will front the connector. Choosing the bundled Caddy proxy also asks for a public DNS name, writes `CONNECTOR_DOMAIN` and `server.trustedProxies`, and ends by recommending `docker compose up -d` (or `docker compose restart connector` after a rerun). It keeps the host-side `DB_HOST` for setup and validation, while Docker uses `CONNECTOR_CONTAINER_DB_HOST` when a loopback database must be reached from the container. Choosing your own proxy or none skips the public-DNS-name prompt entirely and instead recommends `npm run build && npm start` — the bundled Caddy service must not be started in either case, since its traffic would arrive from Caddy's fixed internal address rather than from the internet or your own proxy. Choosing "None" also writes `CONNECTOR_BIND=0.0.0.0` so that if you run the Docker deployment instead (after removing the `caddy` service from `docker-compose.yml`), its published port is actually reachable from the network.
+The wizard connects to your database, introspects tables/columns/foreign keys, and auto-generates `connector.config.yml` + `.env` with sensible defaults. It also asks which reverse proxy will front the connector. Choosing the bundled Caddy proxy also asks for a public DNS name, writes `CONNECTOR_DOMAIN` and `server.trustedProxies`, and ends by recommending `docker compose up -d` (or `docker compose restart connector` after a rerun). It keeps the host-side `DB_HOST` for setup and validation, while Docker uses `CONNECTOR_CONTAINER_DB_HOST` when a loopback database must be reached from the container. Choosing your own proxy or none skips the public-DNS-name prompt entirely and instead recommends `npm run build && npm start` — the bundled Caddy service must not be started in either case, since its traffic would arrive from Caddy's fixed internal address rather than from the internet or your own proxy. Choosing "None" also writes `CONNECTOR_BIND=0.0.0.0` so that if you run the Docker deployment instead, its published port is actually reachable from the network. With Docker, start only the connector with `docker compose up -d connector`: that leaves the bundled Caddy service stopped, with no edit to `docker-compose.yml`.
 
 ### 2. Manual Setup
 
@@ -533,12 +533,24 @@ available" hint when yours is behind. Applying the update is a normal `git pull`
 `connector.config.yml` are both git-ignored (see `.gitignore`), so your credentials and mapping
 survive it untouched.
 
-**Docker (recommended):**
+**Docker (recommended), with the bundled Caddy proxy:**
 
 ```bash
 git pull
 docker compose up -d --build
 ```
+
+**Docker without the bundled proxy** (you chose your own proxy or "None" in `npm run setup`):
+
+```bash
+git pull
+docker compose up -d --build connector
+```
+
+Naming the `connector` service keeps Caddy from starting. If you removed the `caddy` service from
+`docker-compose.yml` by hand and `git pull` now refuses to overwrite your change, run
+`git checkout HEAD -- docker-compose.yml` (this discards all your edits to that file), then run the
+two commands above.
 
 `docker-compose.yml` builds the connector image from this checkout (`build: .`), so `--build` is
 required — a plain `up -d` reuses the previously built image and silently keeps running the old

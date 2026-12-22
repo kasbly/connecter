@@ -9787,10 +9787,16 @@ describe('runWizard', () => {
         );
         // "docker compose up -d" as printed for "bundled" starts Caddy, which
         // this topology's operator no longer trusts — it must not appear as
-        // the recommended start command here (mentioning it only as the
-        // "remove the caddy service first" alternative is fine).
+        // the recommended start command here. Docker installs name the
+        // connector service instead of editing the tracked Compose file.
         expect(consoleLog).not.toHaveBeenCalledWith(
           '\n   Start the connector: docker compose up -d',
+        );
+        expect(consoleLog).toHaveBeenCalledWith(
+          expect.stringContaining('`docker compose up -d connector` with Docker'),
+        );
+        expect(consoleLog).not.toHaveBeenCalledWith(
+          expect.stringContaining('removing the caddy service'),
         );
         expect(promptMocks.input).not.toHaveBeenCalledWith(
           expect.objectContaining({ message: expect.stringContaining('Public DNS name') }),
@@ -9805,7 +9811,7 @@ describe('runWizard', () => {
         ).toBeUndefined();
         // No proxy at all sits in front of the connector, so the published
         // Docker port has to bind every interface, not just loopback, or
-        // `docker compose up -d` (after removing the caddy service) leaves
+        // `docker compose up -d connector` leaves
         // it unreachable from Kasbly (#27785).
         expect(parse(readFileSync(join(directory, '.env'), 'utf-8'))['CONNECTOR_BIND']).toBe(
           '0.0.0.0',

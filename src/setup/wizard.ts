@@ -2617,10 +2617,11 @@ export async function runWizard(): Promise<void> {
     console.log('   Give Kasbly the public HTTPS URL your reverse proxy exposes.');
   } else {
     console.log(
-      (hasExistingConfig || hasExistingEnv
-        ? `\n   Restart your npm start process (or \`${dockerReloadCommand}\` `
-        : '\n   Start the connector: npm run build && npm start (or `docker compose up -d` ') +
-        'after removing the caddy service from docker-compose.yml)',
+      // Naming the service starts it without Caddy (which depends on it, not the
+      // reverse), so the tracked docker-compose.yml stays clean for `git pull`.
+      hasExistingConfig || hasExistingEnv
+        ? `\n   Restart your npm start process (or \`${dockerReloadCommand}\` with Docker)`
+        : '\n   Start the connector: npm run build && npm start (or `docker compose up -d connector` with Docker)',
     );
     console.log(`   Verify locally: curl -fsS http://localhost:${listenPort}/health`);
     console.log(
