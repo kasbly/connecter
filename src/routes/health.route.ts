@@ -248,9 +248,7 @@ export async function probeInventoryResource(
   // `type: string` filters compile to `${column}::text ILIKE` on the live
   // `=` branch (`applyBaseFilterAndConditions`). Probe them the same way so
   // an enum/integer status mapping the query path can serve is not classified
-  // as a broken resource (#26694, #27056). Searchable columns stay uncast —
-  // live search still has no `::text`, and the wizard hides non-text columns
-  // from that checkbox.
+  // as a broken resource (#26694, #27056).
   const stringFilterColumns = Array.from(
     new Set(
       Object.values(resourceConfig.filterableColumns ?? {})
@@ -363,9 +361,8 @@ export async function probeInventoryResource(
     await restoreRepairedSearchRelations();
     searchableColumns = getSearchableColumns(resourceConfig);
     // Selecting a searchable or filter column only proves it exists. Real
-    // search emits uncast `ILIKE` (non-text columns still `42883`); string
-    // filters emit `::text ILIKE`, and range filters use a guarded numeric
-    // CASE expression. This forces those expressions through a zero-row
+    // search and string filters emit `::text ILIKE`, and range filters use a
+    // guarded numeric CASE expression. This forces those expressions through a zero-row
     // `WHERE FALSE` check — never a real query over the merchant's table
     // (#26342) — rather than emptying the mapping sample.
     const runSearchProbe = async () => {
@@ -721,8 +718,9 @@ export function formatUnservableListingUrlWarning(
   const ids = unservableListingUrlIds.map((id) => JSON.stringify(id)).join(', ');
   return (
     `Inventory sample rows have listing URLs that are not absolute http(s) URLs: ${ids}. ` +
-    'Those customer links are dropped. Set resources.inventory.imageUrlPrefix to the public site origin ' +
-    '(rerun `npm run setup`), or set a listing URL template in Kasbly.'
+    'Those listings get no customer link. For a relative path, set resources.inventory.imageUrlPrefix ' +
+    'to the public site origin. A `handle` is never joined to it, so map a permalink column instead ' +
+    '(rerun `npm run setup`). Or set a listing URL template in Kasbly.'
   );
 }
 

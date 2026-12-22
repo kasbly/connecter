@@ -280,14 +280,15 @@ describe('PostgresAdapter searchable-column probe', () => {
 
     await adapter.probeSearchableColumns({
       table: 'cars',
-      columns: ['make', 'model'],
+      // `text[] ~~* text` does not exist, so the probe casts like search (#43657).
+      columns: ['make', '"tags"'],
       probeTerm: '\\0probe',
       baseFilter: 'published = true',
     });
 
     expect(rawMock).toHaveBeenCalledTimes(1);
     expect(rawMock).toHaveBeenCalledWith(
-      'SELECT 1 FROM "public"."cars" WHERE FALSE AND (make ILIKE ? ESCAPE \'\\\' OR model ILIKE ? ESCAPE \'\\\') AND (published = true)',
+      'SELECT 1 FROM "public"."cars" WHERE FALSE AND ((make)::text ILIKE ? ESCAPE \'\\\' OR ("tags")::text ILIKE ? ESCAPE \'\\\') AND (published = true)',
       ['%\\\\0probe%', '%\\\\0probe%'],
     );
   });
@@ -305,7 +306,7 @@ describe('PostgresAdapter searchable-column probe', () => {
     });
 
     expect(rawMock).toHaveBeenCalledWith(
-      'SELECT 1 FROM "catalog"."products" WHERE FALSE AND (sku ILIKE ? ESCAPE \'\\\')',
+      'SELECT 1 FROM "catalog"."products" WHERE FALSE AND ((sku)::text ILIKE ? ESCAPE \'\\\')',
       ['%\\\\0probe%'],
     );
   });
@@ -333,7 +334,7 @@ describe('PostgresAdapter searchable-column probe', () => {
     });
 
     expect(rawMock).toHaveBeenCalledWith(
-      "SELECT 1 FROM \"public\".\"cars\" WHERE FALSE AND (make ILIKE ? ESCAPE '\\' OR fuel::text ILIKE ? ESCAPE '\\' OR status::text ILIKE ? ESCAPE '\\')",
+      "SELECT 1 FROM \"public\".\"cars\" WHERE FALSE AND ((make)::text ILIKE ? ESCAPE '\\' OR fuel::text ILIKE ? ESCAPE '\\' OR status::text ILIKE ? ESCAPE '\\')",
       ['%\\\\0probe%', '%\\\\0probe%', '%\\\\0probe%'],
     );
   });
@@ -392,7 +393,7 @@ describe('PostgresAdapter searchable-column probe', () => {
     });
 
     expect(rawMock).toHaveBeenCalledWith(
-      'SELECT 1 FROM "public"."cars" WHERE FALSE AND (make ILIKE ? ESCAPE \'\\\') AND (metadata \\? \'published\')',
+      'SELECT 1 FROM "public"."cars" WHERE FALSE AND ((make)::text ILIKE ? ESCAPE \'\\\') AND (metadata \\? \'published\')',
       ['%\\\\0probe%'],
     );
   });
@@ -1307,7 +1308,9 @@ describe('PostgresAdapter list count (#17420)', () => {
     const { countQuery, dataQuery } = await runListQuery({ count: 3, conditions });
 
     expect(countQuery.sql).toContain('where (published = true) and year = ?');
-    expect(countQuery.sql).toContain(`(title ILIKE ? ESCAPE '\\' or "makeEn" ILIKE ? ESCAPE '\\')`);
+    expect(countQuery.sql).toContain(
+      `((title)::text ILIKE ? ESCAPE '\\' or ("makeEn")::text ILIKE ? ESCAPE '\\')`,
+    );
     expect(countQuery.bindings).toEqual([2024, '%sonata%', '%sonata%', DEFAULT_COUNT_LIMIT, 1]);
     // Same predicates as the data query — the count must not silently widen or
     // narrow the result set it reports on.
@@ -1334,8 +1337,8 @@ describe('PostgresAdapter list count (#17420)', () => {
     // Two AND-ed parenthesized ILIKE groups — one per search term — not a
     // single flat OR of all four column/term ILIKE predicates.
     const expectedGroups =
-      `(title ILIKE ? ESCAPE '\\' or "makeEn" ILIKE ? ESCAPE '\\') and ` +
-      `(title ILIKE ? ESCAPE '\\' or "makeEn" ILIKE ? ESCAPE '\\')`;
+      `((title)::text ILIKE ? ESCAPE '\\' or ("makeEn")::text ILIKE ? ESCAPE '\\') and ` +
+      `((title)::text ILIKE ? ESCAPE '\\' or ("makeEn")::text ILIKE ? ESCAPE '\\')`;
     expect(dataQuery.sql).toContain(expectedGroups);
     expect(countQuery.sql).toContain(expectedGroups);
     expect(dataQuery.bindings.slice(0, 4)).toEqual([
@@ -1372,7 +1375,7 @@ describe('PostgresAdapter list count (#17420)', () => {
 
     const { countQuery, dataQuery } = await runListQuery({ count: 1, conditions });
     const featureSearch =
-      'COALESCE((SELECT string_agg(__kasbly_search_relation_bounded.value, \' \') FROM (SELECT __kasbly_search_relation.name::text AS value FROM "public"."CarFeature" AS __kasbly_search_relation WHERE __kasbly_search_relation.carId = "public"."Car".id ORDER BY __kasbly_search_relation.carId ASC NULLS LAST, (__kasbly_search_relation.name)::text ASC NULLS LAST LIMIT 100) AS __kasbly_search_relation_bounded), \'\') ILIKE ? ESCAPE \'\\\'';
+      '(COALESCE((SELECT string_agg(__kasbly_search_relation_bounded.value, \' \') FROM (SELECT __kasbly_search_relation.name::text AS value FROM "public"."CarFeature" AS __kasbly_search_relation WHERE __kasbly_search_relation.carId = "public"."Car".id ORDER BY __kasbly_search_relation.carId ASC NULLS LAST, (__kasbly_search_relation.name)::text ASC NULLS LAST LIMIT 100) AS __kasbly_search_relation_bounded), \'\'))::text ILIKE ? ESCAPE \'\\\'';
 
     expect(dataQuery.sql).toContain(featureSearch);
     expect(countQuery.sql).toContain(featureSearch);
@@ -2030,8 +2033,8 @@ describe('PostgresAdapter list count (#17420)', () => {
 
     const { countQuery, dataQuery } = await runListQuery({ count: 1, conditions });
 
-    expect(countQuery.sql).toContain(`title ILIKE ? ESCAPE '\\'`);
-    expect(dataQuery.sql).toContain(`title ILIKE ? ESCAPE '\\'`);
+    expect(countQuery.sql).toContain(`(title)::text ILIKE ? ESCAPE '\\'`);
+    expect(dataQuery.sql).toContain(`(title)::text ILIKE ? ESCAPE '\\'`);
     expect(countQuery.bindings[0]).toBe(String.raw`%50\%\_off\\sale%`);
     expect(dataQuery.bindings[0]).toBe(String.raw`%50\%\_off\\sale%`);
   });
@@ -2230,7 +2233,7 @@ describe('PostgresAdapter `?` in a mapped column name (#36834)', () => {
     expect(dataQuery.sql).toContain('"In Stock\\?"::text ILIKE ?');
     expect(dataQuery.sql).toContain(foldedStatusPredicate('"Main\\?"', 'IN', '?'));
     expect(dataQuery.sql).toContain('"Has Power\\?" >= ?');
-    expect(dataQuery.sql).toContain('"Title\\?" ILIKE ?');
+    expect(dataQuery.sql).toContain('("Title\\?")::text ILIKE ?');
     expect(dataQuery.sql).not.toContain('pg_typeof("Has Power\\?")');
     expect(dataQuery.sql).toContain('order by "In Stock\\?" ASC NULLS LAST, "Id\\?" DESC');
     expect(dataQuery.bindings).toEqual(['yes', 'a', 3, '%x%', 20]);
@@ -2311,7 +2314,7 @@ describe('PostgresAdapter `?` in a mapped column name (#36834)', () => {
     const [sql, bindings] = rawMock.mock.calls[0] as [string, string[]];
     const wire = wireSql(sql, bindings);
     expect(wire.count).toBe(2);
-    expect(wire.sql).toContain('"Notes?" ILIKE $1');
+    expect(wire.sql).toContain('("Notes?")::text ILIKE $1');
     expect(wire.sql).toContain('"In Stock?"::text ILIKE $2');
     expect(wire.sql).toContain('btrim("Power?"::text, ');
   });

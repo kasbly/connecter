@@ -56,8 +56,9 @@ import {
   getSearchableColumnDefault,
   postgresIdentifierLookup,
   isAttributeEligibleColumn,
+  isTemporalColumn,
+  isTagListColumn,
   isListingUrlColumn,
-  isPriceColumnName,
   IMAGE_TYPE_COLUMN_PATTERNS,
   type FilterableColumnSuggestion,
   type RelationSuggestion,
@@ -66,6 +67,7 @@ import {
   normalizeStatusValue,
   toStatusValueToken,
   UNMAPPED_STATUS_FALLBACK,
+  LISTING_URL_ATTRIBUTE_KEYS,
 } from '../mapping/field-mapper.js';
 import { createDatabaseAdapter } from '../db/adapter.factory.js';
 import {
@@ -106,6 +108,7 @@ type FieldMappingTarget = (typeof FIELD_MAPPING_TARGETS)[number];
 
 export const UNMAPPED_FIELD_VALUE = '\0unmapped';
 export const FIXED_VALUE_FIELD_VALUE = '\0fixed-value';
+export const CHOOSE_COLUMN_VALUE = '\0choose-column';
 const FIXED_VALUE_FIELDS = new Set<FieldMappingTarget>(['currency', 'category', 'status']);
 // The wizard cannot save without these, so their prompt never offers "Do not map".
 const REQUIRED_FIELDS: readonly FieldMappingTarget[] = ['title', 'price', 'currency'];
@@ -153,10 +156,9 @@ function isCompatibleFieldColumn(field: FieldMappingTarget, column: MappingColum
     ) {
       return true;
     }
-    // Imported catalogues store prices as text ('149'). mapRowToInventoryItem
-    // already parses those with Number(); excluding them made the required-field
-    // fallback substitute the primary key.
-    return isTextColumn(column) && isPriceColumnName(column.name);
+    // Imported catalogues store prices as text ('149'), which
+    // mapRowToInventoryItem parses with Number().
+    return isTextColumn(column);
   }
 
   if (field === 'images') {
@@ -479,11 +481,26 @@ export function getFieldMappingPrompt(
     })),
   ];
 
-  const requiredFallback =
-    field === 'price'
-      ? (columnNames.find((columnName) => !isListingIdLikeColumn(columnName)) ??
-        UNMAPPED_FIELD_VALUE)
-      : (columnNames[0] ?? UNMAPPED_FIELD_VALUE);
+  // A saved fixed value wins over a newly suggested column; the column stays a choice.
+  let defaultValue =
+    keepFixedValue && FIXED_VALUE_FIELDS.has(field)
+      ? FIXED_VALUE_FIELD_VALUE
+      : suggestedColumn && columnNames.includes(suggestedColumn)
+        ? suggestedColumn
+        : field === 'currency'
+          ? FIXED_VALUE_FIELD_VALUE
+          : UNMAPPED_FIELD_VALUE;
+  // With nothing recognised for title or price, any preselected column is a guess
+  // that Enter would save (a stock count quoted as the price, #43656). The prompt
+  // needs some first choice, so make it one that selects no column.
+  if (
+    defaultValue === UNMAPPED_FIELD_VALUE &&
+    REQUIRED_FIELDS.includes(field) &&
+    columnNames.length > 0
+  ) {
+    choices.unshift({ name: 'Choose a column below', value: CHOOSE_COLUMN_VALUE });
+    defaultValue = CHOOSE_COLUMN_VALUE;
+  }
 
   return {
     message:
@@ -491,17 +508,7 @@ export function getFieldMappingPrompt(
         ? 'Which column contains the images? (one URL or path, a PostgreSQL text array, or a JSON array of URLs or {"src": "..."} / {"url": "..."} objects; e.g. ["https://example.com/photo.jpg"]). Absolute http(s) URLs work directly. Site-relative paths such as "/uploads/car-123.jpg" and bare filenames such as "car-123.jpg" work when you enter the public site origin in Step 6a.'
         : `Which column contains the ${field}?`,
     choices,
-    // A saved fixed value wins over a newly suggested column; the column stays a choice.
-    default:
-      keepFixedValue && FIXED_VALUE_FIELDS.has(field)
-        ? FIXED_VALUE_FIELD_VALUE
-        : suggestedColumn && columnNames.includes(suggestedColumn)
-          ? suggestedColumn
-          : field === 'currency' && FIXED_VALUE_FIELDS.has(field)
-            ? FIXED_VALUE_FIELD_VALUE
-            : REQUIRED_FIELDS.includes(field)
-              ? requiredFallback
-              : UNMAPPED_FIELD_VALUE,
+    default: defaultValue,
   };
 }
 
@@ -858,6 +865,9 @@ async function collectConfiguredRelation(options: {
   // prompt further down.
   const typeColumn =
     suggestion.relationType === 'images' ? suggestImageTypeColumn(relTable.columns) : null;
+  // `_at` dates stay hidden here as they do in the row attribute list.
+  const isExposable = (col: IntrospectedColumn) =>
+    isAttributeEligibleColumn(col) && !(isTemporalColumn(col) && /(At|_at)$/.test(col.name));
   const selectableColumns = relTable.columns.filter((col) => {
     if (col.name === suggestion.foreignKeyColumn || col.isPrimaryKey) return false;
     // Only the URL field (via `imageUrlField`) and the type column (via
@@ -869,20 +879,18 @@ async function collectConfiguredRelation(options: {
     }
     // Same text/numeric/enum allowlist as row attributes — bytea/geometry
     // would ship as Buffer JSON inside a generic relation's attributes.
-    return isAttributeEligibleColumn(col);
+    return isExposable(col);
   });
   const defaultColumn =
     suggestion.relationType === 'images'
       ? pickImageUrlColumn(selectableColumns)
       : suggestion.relationType === 'features'
-        ? pickFlattenColumn(selectableColumns)
+        ? // Date and time columns are offered unticked.
+          pickFlattenColumn(selectableColumns.filter((col) => !isTemporalColumn(col)))
         : undefined;
   if (selectableColumns.length === 0) {
     const hasBinaryColumn = relTable.columns.some(
-      (col) =>
-        col.name !== suggestion.foreignKeyColumn &&
-        !col.isPrimaryKey &&
-        !isAttributeEligibleColumn(col),
+      (col) => col.name !== suggestion.foreignKeyColumn && !col.isPrimaryKey && !isExposable(col),
     );
     console.log(
       `\nNote: ${suggestion.table} has no eligible columns to expose. ` +
@@ -1404,7 +1412,14 @@ export async function runWizard(): Promise<void> {
       keepSavedImageSkip ? undefined : (existingSelection ?? suggestedColumn),
       !existingSelection && existingMapping?.startsWith("'") === true,
     );
-    const selectedValue = await select(prompt);
+    let selectedValue = await select(prompt);
+    while (selectedValue === CHOOSE_COLUMN_VALUE) {
+      console.log(
+        `\nNo column is preselected for ${field}. Move to the column that holds it and press Enter. ` +
+          'If no column does, press Ctrl+C, expose one through a view and run setup again.',
+      );
+      selectedValue = await select(prompt);
+    }
 
     if (selectedValue === UNMAPPED_FIELD_VALUE) {
       // No config key records "there is no status column", so the one chance the
@@ -1551,18 +1566,12 @@ export async function runWizard(): Promise<void> {
       isAttributeEligibleColumn(column),
   );
 
-  const unsupportedTagColumns = selectedTable.columns.filter((column) => {
-    const normalizedType = column.type.trim().toLowerCase();
-    return (
-      /(?:tag|feature)/i.test(column.name) &&
-      (normalizedType === 'array' || normalizedType === 'json' || normalizedType === 'jsonb')
-    );
-  });
-  if (unsupportedTagColumns.length > 0) {
+  const tagListColumns = unmappedColumns.filter(isTagListColumn);
+  if (tagListColumns.length > 0) {
     console.log(
-      `Note: ${unsupportedTagColumns.map((column) => `"${column.name}"`).join(', ')} ` +
-        'is JSON/array data and cannot be published or searched as a plain attribute. ' +
-        'If it contains customer-facing tags, add a flattened relation in Step 5 instead.',
+      `Note: ${tagListColumns.map((column) => `"${column.name}"`).join(', ')} ` +
+        'is JSON/array data. Select it below to publish it as an attribute, ' +
+        'and in Step 3b to make it searchable.',
     );
   }
 
@@ -1592,8 +1601,8 @@ export async function runWizard(): Promise<void> {
   console.log('\nStep 3b: Search Configuration');
   const searchSuggestions = suggestSearchableColumns(selectedTable.columns);
   const suggestedSearchNames = new Set(searchSuggestions.map((s) => s.columnName));
-  const allTextColumns = selectedTable.columns
-    .filter(isTextColumn)
+  const searchColumnChoices = selectedTable.columns
+    .filter((column) => isTextColumn(column) || isTagListColumn(column))
     .filter((column) => !column.isPrimaryKey || suggestedSearchNames.has(column.name))
     .map((c) => c.name);
   const mappedTitleColumn = selectedTable.columns.find(
@@ -1605,10 +1614,10 @@ export async function runWizard(): Promise<void> {
   )?.name;
 
   let searchableColumns: string[] = [];
-  if (allTextColumns.length > 0) {
+  if (searchColumnChoices.length > 0) {
     searchableColumns = await checkbox({
       message: 'Which columns should be searchable? (full-text search)',
-      choices: allTextColumns.map((name) => ({
+      choices: searchColumnChoices.map((name) => ({
         name,
         value: name,
         checked: getSearchableColumnDefault(
@@ -2274,9 +2283,7 @@ export async function runWizard(): Promise<void> {
     ...filterableColumnsFromSelection,
   };
 
-  const hasListingUrlAttribute = ['url', 'listingUrl', 'listing_url', 'link', 'handle'].some(
-    (key) => Boolean(attributes[key]),
-  );
+  const hasListingUrlAttribute = LISTING_URL_ATTRIBUTE_KEYS.some((key) => Boolean(attributes[key]));
   // WordPress and Magento commonly store public image and permalink paths
   // relative to the site origin. Ask whenever either mapping needs resolving.
   let imageUrlPrefix = existingInventory?.imageUrlPrefix;
@@ -2361,7 +2368,7 @@ export async function runWizard(): Promise<void> {
         ...(statusValues ? { statusValues } : {}),
         ...(unknownStatusPolicy ? { unknownStatusPolicy } : {}),
         ...(Object.keys(attributes).length > 0 ? { attributes } : {}),
-        ...(allTextColumns.length > 0 ||
+        ...(searchColumnChoices.length > 0 ||
         existingConfig?.resources.inventory.searchableColumns?.length === 0
           ? { searchableColumns: searchableColumns.map(quoteIfNeeded) }
           : {}),
@@ -2392,6 +2399,7 @@ export async function runWizard(): Promise<void> {
   // Validate through the same adapter and probe that `/health`, `validate`, and
   // Kasbly's Test connection use. This keeps setup's sample row, filtering,
   // ordering, relation reads, and wire-contract validation in lockstep.
+  let hasUnservableListingUrls = false;
   const validationAdapter = createDatabaseAdapter({
     ...config.database,
     host: dbHost,
@@ -2410,6 +2418,7 @@ export async function runWizard(): Promise<void> {
       unsearchableRelations,
       unreadableUpdatedAtIds,
     } = await probeInventoryResource(validationAdapter, config.resources.inventory);
+    hasUnservableListingUrls = unservableListingUrlIds.length > 0;
     // Mirrors `npm run validate` (cli.ts): an unmapped source status is silently
     // reported as unknownStatusPolicy and withheld from customers, so the
     // operator must be told before the config is saved, not just at the next
@@ -2636,9 +2645,10 @@ export async function runWizard(): Promise<void> {
   // to that Kasbly-side setting, so this can't tell whether a template is
   // already covering it — same limitation the original warning had — but it
   // now checks every alias Kasbly reads, not just `url`/`listingUrl`, so a
-  // column already published under `listing_url`/`link`/`handle` no longer
-  // trips a false warning (#28246).
-  if (!hasListingUrlAttribute) {
+  // column already published under `listing_url`/`link` no longer trips a
+  // false warning (#28246). A `handle` counts only when the sampled values are
+  // already absolute URLs, which the probe reports.
+  if (!hasListingUrlAttribute && (!attributes['handle'] || hasUnservableListingUrls)) {
     console.log(
       '   No listing-URL column was mapped: every AI product card will be missing its link ' +
         'until you either rerun setup and answer "Which column is the per-row customer-facing ' +

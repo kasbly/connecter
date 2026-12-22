@@ -17,11 +17,11 @@ import {
   getInStockFilterDefault,
   suggestFilterableColumns,
   isAttributeEligibleColumn,
+  isTagListColumn,
   isTextColumn,
   classifyRelationType,
   suggestJoinColumn,
   isListingUrlColumn,
-  isPriceColumnName,
 } from '../suggest.js';
 import type { IntrospectedColumn, IntrospectedTable, ForeignKeyInfo } from '../introspect.js';
 
@@ -86,16 +86,58 @@ describe('suggestFieldMappings', () => {
     );
   });
 
-  it.each(['price', 'cost', 'amount', 'sale_price', 'saleprice', 'salePrice'])(
-    'recognizes %s as a price column name',
-    (columnName) => {
-      expect(isPriceColumnName(columnName)).toBe(true);
+  it.each([
+    'selling_price',
+    'sellingPrice',
+    'regular_price',
+    'unit_price',
+    'retail_price',
+    'list_price',
+    'current_price',
+    'final_price',
+    'price_sar',
+    'selling_price_aed',
+    'regularPriceUsd',
+  ])('suggests %s as the price over stock and an acquisition cost (#43656)', (name) => {
+    const suggestions = suggestFieldMappings([
+      col('id', 'integer', true),
+      col('stock', 'integer'),
+      col('cost', 'numeric'),
+      col(name, 'numeric'),
+    ]);
+
+    expect(suggestions.find((s) => s.suggestedMapping === 'price')?.columnName).toBe(name);
+  });
+
+  it('prefers the price charged over a list price, whatever the column order', () => {
+    for (const [listed, charged] of [
+      ['regular_price', 'sale_price'],
+      ['list_price', 'selling_price_sar'],
+      ['price_usd', 'price'],
+    ] as const) {
+      const suggestions = suggestFieldMappings([col(listed, 'numeric'), col(charged, 'numeric')]);
+
+      expect(suggestions.find((s) => s.suggestedMapping === 'price')?.columnName).toBe(charged);
+    }
+  });
+
+  it.each(['product_title', 'listingTitle', 'item_name', 'product_title_ar'])(
+    'suggests %s as the title over the SKU (#43656)',
+    (name) => {
+      const suggestions = suggestFieldMappings([col('sku'), col(name)]);
+
+      expect(suggestions.find((s) => s.suggestedMapping === 'title')?.columnName).toBe(name);
     },
   );
 
-  it('does not treat formatted_price or the listing id as a price column name', () => {
-    expect(isPriceColumnName('formatted_price')).toBe(false);
-    expect(isPriceColumnName('id')).toBe(false);
+  it('does not treat stock, year or formatted_price as a price', () => {
+    const suggestions = suggestFieldMappings([
+      col('stock', 'integer'),
+      col('year', 'integer'),
+      col('formatted_price', 'text'),
+    ]);
+
+    expect(suggestions.some((s) => s.suggestedMapping === 'price')).toBe(false);
   });
 
   it('suggests a row-level image column as the images field', () => {
@@ -892,6 +934,16 @@ describe('isTextColumn', () => {
   });
 });
 
+describe('isTagListColumn (#43657)', () => {
+  it('accepts array and JSON tag/feature columns only', () => {
+    expect(isTagListColumn(col('tags', 'ARRAY'))).toBe(true);
+    expect(isTagListColumn(col('features', 'jsonb'))).toBe(true);
+    expect(isTagListColumn(col('metadata', 'jsonb'))).toBe(false);
+    expect(isTagListColumn(col('tags', 'text'))).toBe(false);
+    expect(isTagListColumn({ ...col('feature_scans', 'ARRAY'), udtName: '_bytea' })).toBe(false);
+  });
+});
+
 describe('isAttributeEligibleColumn', () => {
   it('allows text, boolean, numeric, JSON, array, and enum columns', () => {
     expect(isAttributeEligibleColumn(col('title', 'text'))).toBe(true);
@@ -937,9 +989,50 @@ describe('isAttributeEligibleColumn', () => {
       false,
     );
   });
+
+  it('accepts date and time columns (#43659)', () => {
+    for (const type of [
+      'date',
+      'timestamp',
+      'timestamptz',
+      'time',
+      'timestamp without time zone',
+      'timestamp with time zone',
+      'time without time zone',
+      'time with time zone',
+    ]) {
+      expect(isAttributeEligibleColumn(col('available_from', type)), type).toBe(true);
+    }
+  });
+});
+
+describe('date columns are never preselected (#43659)', () => {
+  it('leaves the model and make targets to non-date columns', () => {
+    const suggestions = suggestFieldMappings([
+      col('model_date', 'date'),
+      col('make_time', 'timestamp with time zone'),
+      col('model'),
+      col('make'),
+    ]);
+    expect(suggestions.map((s) => [s.columnName, s.suggestedMapping])).toEqual([
+      ['make', 'make'],
+      ['model', 'model'],
+    ]);
+  });
 });
 
 describe('classifyRelationType', () => {
+  it('does not classify a date-only photo_date column as an images relation (#43659)', () => {
+    expect(
+      classifyRelationType({
+        name: 'inspections',
+        kind: 'table',
+        rowCount: 1,
+        columns: [col('id', 'uuid', true), col('car_id', 'uuid'), col('photo_date', 'date')],
+      }),
+    ).toBe('features');
+  });
+
   it('does not classify a binary image-named column as an images relation', () => {
     expect(
       classifyRelationType({

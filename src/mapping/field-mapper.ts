@@ -21,8 +21,13 @@ export interface ConnectorInventoryItem {
   updatedAt: string | null;
 }
 
-/** Attribute names Kasbly recognizes as a per-listing customer URL. */
-export const LISTING_URL_ATTRIBUTE_KEYS = ['url', 'listingUrl', 'listing_url', 'link', 'handle'];
+/**
+ * Attribute names holding a per-listing customer URL or page path. `handle` is
+ * deliberately absent: it is a slug (Shopify's page is `/products/<handle>`),
+ * so joining it to the site origin publishes a 404. Kasbly links it only when
+ * the value is already an absolute web URL.
+ */
+export const LISTING_URL_ATTRIBUTE_KEYS = ['url', 'listingUrl', 'listing_url', 'link'];
 
 /**
  * Clock skew and a listing stamped a few hours ahead are fine. A 1000× seconds
@@ -201,6 +206,17 @@ function errorMessage(error: unknown): string {
 }
 
 /**
+ * A PostgreSQL DATE: a `Date` at UTC midnight for comparisons and `updatedAt`,
+ * serialised as the calendar day (`2027-01-05`) wherever a row value is
+ * published.
+ */
+export class CalendarDate extends Date {
+  override toJSON(): string {
+    return this.toISOString().split('T')[0]!;
+  }
+}
+
+/**
  * Coerce a mapped price. `Number(null ?? 0)` is 0, which is legal on the wire
  * and would quote an unpriced listing as free. NULL/missing/blank/non-finite values
  * must fail the same contract empty title/currency already fail.
@@ -226,14 +242,16 @@ function toMappedString(value: unknown): string {
 /**
  * Flattened feature search matches `column::text`. node-pg returns int/real
  * and boolean as JS values (bigint/numeric already arrive as strings), so
- * publish those scalars as the same text. Null, non-finite numbers, objects,
- * and arrays stay dropped.
+ * publish those scalars as the same text. Dates and timestamps publish as they
+ * serialise elsewhere. Null, non-finite numbers, other objects, and arrays stay
+ * dropped.
  */
 function flattenRelationValue(value: unknown): string | undefined {
   if (typeof value === 'string') return value;
   if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
     return String(value);
   }
+  if (value instanceof Date && Number.isFinite(value.getTime())) return value.toJSON();
   return undefined;
 }
 
@@ -725,22 +743,24 @@ export function normalizeListingUrl(value: unknown, imageUrlPrefix?: string): st
   return url.startsWith('/') ? `${prefix}${url}` : `${prefix}/${url}`;
 }
 
-/** Return configured listing URL values the mapper cannot turn into public URLs. */
+/** Return configured listing URL values that leave the row without a public URL. */
 export function getUnservableListingUrlValues(
   row: Record<string, unknown>,
   config: InventoryResourceConfig,
 ): unknown[] {
-  if (!config.attributes) return [];
-  return LISTING_URL_ATTRIBUTE_KEYS.flatMap((key) => {
+  const read = (key: string): string => {
     const columnExpr = config.attributes?.[key];
-    if (!columnExpr) return [];
-    const value = resolveColumnValue(row, columnExpr);
-    return typeof value === 'string' &&
-      value.trim() &&
-      !normalizeListingUrl(value, config.imageUrlPrefix)
-      ? [value]
-      : [];
-  });
+    const value = columnExpr ? resolveColumnValue(row, columnExpr) : undefined;
+    return typeof value === 'string' && value.trim() ? value : '';
+  };
+  const values = LISTING_URL_ATTRIBUTE_KEYS.map(read).filter(Boolean);
+  const unservable = values.filter((value) => !normalizeListingUrl(value, config.imageUrlPrefix));
+  // A handle never takes the origin, and only matters when no other URL works.
+  const handle = read('handle');
+  if (handle && !normalizeListingUrl(handle) && unservable.length === values.length) {
+    unservable.push(handle);
+  }
+  return unservable;
 }
 
 /** Return a normalized public origin, defensively ignoring invalid legacy config. */

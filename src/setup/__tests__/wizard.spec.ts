@@ -25,6 +25,7 @@ import {
   formatInventoryDiff,
   formatMissingRequiredMappingsError,
   getFieldMappingPrompt,
+  CHOOSE_COLUMN_VALUE,
   getIdColumnPrompt,
   getSetupHostDefault,
   getStatusValueDefault,
@@ -362,12 +363,12 @@ describe('getFieldMappingPrompt', () => {
       expect(prompt.choices.map((choice) => choice.value)).not.toContain(UNMAPPED_FIELD_VALUE);
       expect(prompt.choices.map((choice) => choice.value)).toContain(prompt.default);
     }
-    expect(getFieldMappingPrompt('title', columns).default).toBe('title_ar');
+    expect(getFieldMappingPrompt('title', columns, 'title_ar').default).toBe('title_ar');
     expect(getFieldMappingPrompt('category', columns).choices[0]?.value).toBe(UNMAPPED_FIELD_VALUE);
   });
 
   it('keeps "Do not map" for a required field with no compatible column at all', () => {
-    const prompt = getFieldMappingPrompt('price', [{ name: 'name', type: 'text' }]);
+    const prompt = getFieldMappingPrompt('price', [{ name: 'meta', type: 'jsonb' }]);
 
     expect(prompt.choices).toEqual([
       { name: 'Do not map this field', value: UNMAPPED_FIELD_VALUE },
@@ -404,7 +405,20 @@ describe('getFieldMappingPrompt', () => {
     expect(prompt.choices).toContainEqual({ name: 'unit_price', value: 'unit_price' });
   });
 
-  it('only offers numeric columns for price mappings', () => {
+  it.each(['title', 'price'] as const)(
+    'preselects no column for an unrecognised %s (#43656)',
+    (field) => {
+      const prompt = getFieldMappingPrompt(field, [
+        { name: 'sku', type: 'text' },
+        { name: 'stock', type: 'integer' },
+      ]);
+
+      expect(prompt.default).toBe(CHOOSE_COLUMN_VALUE);
+      expect(prompt.choices[0]?.value).toBe(CHOOSE_COLUMN_VALUE);
+    },
+  );
+
+  it('offers numeric and text columns for price mappings', () => {
     const prompt = getFieldMappingPrompt('price', [
       { name: 'name', type: 'text' },
       { name: 'formatted_price', type: 'varchar' },
@@ -413,7 +427,7 @@ describe('getFieldMappingPrompt', () => {
     ]);
 
     expect(prompt.choices.map((choice) => choice.value)).toContain('amount');
-    expect(prompt.choices.map((choice) => choice.value)).not.toContain('formatted_price');
+    expect(prompt.choices.map((choice) => choice.value)).toContain('formatted_price');
     expect(prompt.choices.map((choice) => choice.value)).not.toContain('legacy_price');
   });
 
@@ -432,7 +446,6 @@ describe('getFieldMappingPrompt', () => {
     expect(prompt.default).toBe('price');
     expect(prompt.choices.map((choice) => choice.value)).toContain('price');
     expect(prompt.choices.map((choice) => choice.value)).not.toContain('id');
-    expect(prompt.choices.map((choice) => choice.value)).not.toContain('title');
   });
 
   it('does not fall back to the integer primary key when no price column is compatible (#38635)', () => {
@@ -442,10 +455,8 @@ describe('getFieldMappingPrompt', () => {
       { name: 'currency', type: 'varchar' },
     ]);
 
-    expect(prompt.choices).toEqual([
-      { name: 'Do not map this field', value: UNMAPPED_FIELD_VALUE },
-    ]);
-    expect(prompt.default).toBe(UNMAPPED_FIELD_VALUE);
+    expect(prompt.choices.map((choice) => choice.value)).not.toContain('id');
+    expect(prompt.default).toBe(CHOOSE_COLUMN_VALUE);
   });
 
   it('offers boolean columns for status mappings', () => {
@@ -1424,6 +1435,7 @@ describe('runWizard', () => {
       raw: vi.fn().mockResolvedValue({ rows: [] }),
     });
 
+    let priceAsks = 0;
     vi.clearAllMocks();
     promptMocks.select.mockImplementation(
       (prompt: { message: string; default?: string; choices: Array<{ value: string }> }) => {
@@ -1436,6 +1448,8 @@ describe('runWizard', () => {
           return Promise.resolve('id');
         if (prompt.message.startsWith('Which reverse proxy')) return Promise.resolve('none');
         const field = /^Which column contains the (\w+)\?$/.exec(prompt.message)?.[1];
+        // Enter on the unselected price prompt must ask again, not save a column.
+        if (field === 'price' && priceAsks++ === 0) return Promise.resolve(CHOOSE_COLUMN_VALUE);
         if (field && ['title', 'price', 'currency'].includes(field)) return Promise.resolve(field);
         return Promise.resolve(UNMAPPED_FIELD_VALUE);
       },
@@ -1480,6 +1494,7 @@ describe('runWizard', () => {
     try {
       process.chdir(directory);
       await runWizard();
+      expect(priceAsks).toBe(2);
       const inventory = loadExistingSetupConfig(
         join(directory, 'connector.config.yml'),
         join(directory, '.env'),
@@ -2982,6 +2997,119 @@ describe('runWizard', () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+  it('offers a child date column unticked, hides `_at` ones and flattens a selection (#43659)', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
+    const previousDirectory = process.cwd();
+    vi.clearAllMocks();
+    const db = Object.assign(vi.fn(), {
+      destroy: vi.fn().mockResolvedValue(undefined),
+      withSchema: vi.fn(() => ({
+        table: vi.fn(() => ({ first: vi.fn().mockResolvedValue(null) })),
+      })),
+      raw: vi.fn(() => Promise.resolve({ rows: [] })),
+    });
+    const column = (name: string, type: string, isPrimaryKey = false) => ({
+      name,
+      type,
+      nullable: false,
+      isPrimaryKey,
+    });
+    promptMocks.select.mockImplementation(({ message }: { message: string }) => {
+      if (message.startsWith('Database type')) return Promise.resolve('postgres');
+      if (message.startsWith('Which table contains')) return Promise.resolve('tours');
+      if (message.startsWith('Which column is the unique listing id')) return Promise.resolve('id');
+      if (message.startsWith('Which reverse proxy')) return Promise.resolve('bundled');
+      const fieldMatch = /^Which column contains the (\w+)\?$/.exec(message);
+      if (fieldMatch && ['title', 'price', 'currency'].includes(fieldMatch[1]!)) {
+        return Promise.resolve(fieldMatch[1]);
+      }
+      return Promise.resolve('\0unmapped');
+    });
+    promptMocks.input.mockImplementation(({ message }: { message: string }) => {
+      if (message.startsWith('Host')) return Promise.resolve('database.example.com');
+      if (message.startsWith('Port')) return Promise.resolve('5432');
+      if (message.startsWith('Database name')) return Promise.resolve('catalog');
+      if (message.startsWith('PostgreSQL schema')) return Promise.resolve('public');
+      if (message.startsWith('Public DNS name'))
+        return Promise.resolve('connector.merchant.example');
+      return Promise.resolve('reader');
+    });
+    promptMocks.password.mockResolvedValue('p@ss#word');
+    promptMocks.confirm.mockImplementation(({ message }: { message: string }) =>
+      Promise.resolve(!message.startsWith('Does this database require TLS')),
+    );
+    promptMocks.checkbox.mockImplementation(({ message }: { message: string }) => {
+      if (message.startsWith('Which columns should be searchable'))
+        return Promise.resolve(['title']);
+      if (message.startsWith('Select columns from departures')) {
+        return Promise.resolve(['value_date']);
+      }
+      return Promise.resolve([]);
+    });
+    vi.mocked(introspectDatabase).mockResolvedValueOnce({
+      db: db as never,
+      result: {
+        tables: [
+          {
+            name: 'tours',
+            kind: 'table',
+            rowCount: 4,
+            columns: [
+              column('id', 'uuid', true),
+              column('title', 'text'),
+              column('price', 'numeric'),
+              column('currency', 'varchar'),
+            ],
+          },
+          {
+            name: 'departures',
+            kind: 'table',
+            rowCount: 8,
+            columns: [
+              column('id', 'uuid', true),
+              column('tour_id', 'uuid'),
+              column('value_date', 'date'),
+              column('created_at', 'timestamp with time zone'),
+            ],
+          },
+        ],
+        foreignKeys: [
+          {
+            constraintName: 'departures_tour_id_fkey',
+            fromTable: 'departures',
+            fromColumn: 'tour_id',
+            toTable: 'tours',
+            toColumn: 'id',
+          },
+        ],
+      },
+      retriedWithTls: false,
+    });
+
+    try {
+      process.chdir(directory);
+      await runWizard();
+
+      const call = promptMocks.checkbox.mock.calls.find(([arg]) =>
+        (arg as { message: string }).message.startsWith('Select columns from departures'),
+      );
+      const choices = (call?.[0] as { choices: Array<{ value: string; checked: boolean }> })
+        .choices;
+      expect(choices.map((c) => [c.value, c.checked])).toEqual([['value_date', false]]);
+      const config = loadExistingSetupConfig(
+        join(directory, 'connector.config.yml'),
+        join(directory, '.env'),
+      );
+      expect(config.resources.inventory.relations?.['departures__tour_id']).toMatchObject({
+        fields: { value_date: '"value_date"' },
+        flatten: 'value_date',
+      });
+    } finally {
+      process.chdir(previousDirectory);
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('skips a blob-only child relation instead of opening an empty checkbox', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
     const previousDirectory = process.cwd();
@@ -5672,10 +5800,10 @@ describe('runWizard', () => {
     promptMocks.confirm.mockImplementation(({ message }) =>
       Promise.resolve(message.startsWith('Does this database require TLS') ? false : true),
     );
-    promptMocks.checkbox.mockImplementation(({ message }) => {
+    promptMocks.checkbox.mockImplementation(({ message, choices }) => {
       if (message.startsWith('Select additional')) return Promise.resolve(['notes']);
       if (message.startsWith('Which columns should be searchable')) {
-        return Promise.resolve(['title']);
+        return Promise.resolve(choices.map((choice: { value: string }) => choice.value));
       }
       return Promise.resolve([]);
     });
@@ -5694,6 +5822,8 @@ describe('runWizard', () => {
               { name: 'currency', type: 'varchar', nullable: false, isPrimaryKey: false },
               { name: 'photo_data', type: 'bytea', nullable: true, isPrimaryKey: false },
               { name: 'notes', type: 'text', nullable: true, isPrimaryKey: false },
+              { name: 'tags', type: 'ARRAY', nullable: true, isPrimaryKey: false },
+              { name: 'model_date', type: 'date', nullable: true, isPrimaryKey: false },
             ],
           },
         ],
@@ -5719,6 +5849,11 @@ describe('runWizard', () => {
       );
       const choices = call?.[0].choices as Array<{ value: string }>;
       expect(choices.map((c) => c.value)).not.toContain('photo_data');
+      expect(choices).toContainEqual({
+        name: 'model_date (date)',
+        value: 'model_date',
+        checked: false,
+      }); // #43659
 
       const config = loadExistingSetupConfig(
         join(directory, 'connector.config.yml'),
@@ -5727,9 +5862,7 @@ describe('runWizard', () => {
       const inventory = config.resources.inventory;
       expect(inventory.attributes).not.toHaveProperty('photo_data');
 
-      // Even if the source row carries a Buffer for the excluded column, it
-      // never reaches attributes — the bug this closes shipped it as
-      // `{"type":"Buffer","data":[...]}` on every listing.
+      // A Buffer in the source row for the excluded column never reaches attributes.
       expect(
         mapRowToInventoryItem(
           {
@@ -5745,13 +5878,14 @@ describe('runWizard', () => {
         ).attributes,
       ).toEqual({ notes: 'Great condition' });
 
-      // Images was left unmapped and there is no images relation (no FKs at
-      // all here), so the wizard has to say so out loud rather than silently
-      // shipping a photo-less catalog.
+      // Images is unmapped with no images relation (no FKs here), so the wizard
+      // has to say so out loud rather than silently shipping a photo-less catalog.
       expect(consoleLog).toHaveBeenCalledWith(
         expect.stringContaining('no images source configured'),
       );
       expect(consoleLog).toHaveBeenCalledWith(expect.stringContaining('cannot become images[]'));
+      expect(inventory.searchableColumns).toEqual(['"title"', '"currency"', '"notes"', '"tags"']); // #43657
+      expect(consoleLog).toHaveBeenCalledWith(expect.stringContaining('"tags" is JSON/array data'));
     } finally {
       consoleLog.mockRestore();
       process.chdir(previousDirectory);
@@ -6237,93 +6371,111 @@ describe('runWizard', () => {
     }
   });
 
-  it('does not warn about a missing listing-URL column when one was published under the `link` alias (#28246)', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
-    const previousDirectory = process.cwd();
-    const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    const db = Object.assign(vi.fn(), {
-      destroy: vi.fn().mockResolvedValue(undefined),
-      withSchema: vi.fn(() => ({
-        table: vi.fn(() => ({ first: vi.fn().mockResolvedValue(null) })),
-      })),
-    });
+  it.each([
+    { handles: 'absolute URLs', unservableListingUrlIds: [], warns: false },
+    { handles: 'slugs', unservableListingUrlIds: ['1'], warns: true },
+  ])(
+    'treats a ticked `handle` column of $handles as a listing URL only when absolute',
+    async ({ unservableListingUrlIds, warns }) => {
+      const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
+      const previousDirectory = process.cwd();
+      const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      const db = Object.assign(vi.fn(), {
+        destroy: vi.fn().mockResolvedValue(undefined),
+        withSchema: vi.fn(() => ({
+          table: vi.fn(() => ({ first: vi.fn().mockResolvedValue(null) })),
+        })),
+      });
 
-    promptMocks.select.mockImplementation(({ message }: { message: string }) => {
-      if (message.startsWith('Database type')) return Promise.resolve('postgres');
-      if (message.startsWith('Which table contains')) return Promise.resolve('products');
-      if (message.startsWith('Which column is the unique listing id')) {
-        return Promise.resolve('id');
-      }
-      if (message.startsWith('Which reverse proxy')) return Promise.resolve('bundled');
-      const fieldMatch = /^Which column contains the (\w+)\?$/.exec(message);
-      if (fieldMatch && ['title', 'price', 'currency'].includes(fieldMatch[1]!)) {
-        return Promise.resolve(fieldMatch[1]);
-      }
-      // Skips the dedicated listing-URL prompt: this merchant's column is
-      // named `handle`, which does not match any of suggest.ts's url-shaped
-      // patterns, so it only reaches `attributes.handle` through the manual
-      // "additional attributes" checkbox below — still a customer-URL alias
-      // `providerCustomerListingUrl` (packages/shared) reads.
-      return Promise.resolve('\0unmapped');
-    });
-    promptMocks.input.mockImplementation(({ message }: { message: string }) => {
-      if (message.startsWith('Host')) return Promise.resolve('database.example.com');
-      if (message.startsWith('Port')) return Promise.resolve('5432');
-      if (message.startsWith('Database name')) return Promise.resolve('catalog');
-      if (message.startsWith('PostgreSQL schema')) return Promise.resolve('public');
-      if (message.startsWith('Public DNS name')) {
-        return Promise.resolve('connector.merchant.example');
-      }
-      return Promise.resolve('reader');
-    });
-    promptMocks.password.mockResolvedValue('p@ss#word');
-    promptMocks.confirm.mockImplementation(({ message }: { message: string }) =>
-      Promise.resolve(!message.startsWith('Does this database require TLS')),
-    );
-    promptMocks.checkbox.mockImplementation(({ message }: { message: string }) => {
-      if (message.startsWith('Select additional')) return Promise.resolve(['handle']);
-      return Promise.resolve([]);
-    });
-    vi.mocked(introspectDatabase).mockResolvedValueOnce({
-      db: db as never,
-      result: {
-        tables: [
-          {
-            name: 'products',
-            kind: 'table',
-            rowCount: 40,
-            columns: [
-              { name: 'id', type: 'uuid', nullable: false, isPrimaryKey: true },
-              { name: 'title', type: 'text', nullable: false, isPrimaryKey: false },
-              { name: 'price', type: 'numeric', nullable: false, isPrimaryKey: false },
-              { name: 'currency', type: 'varchar', nullable: false, isPrimaryKey: false },
-              { name: 'handle', type: 'text', nullable: true, isPrimaryKey: false },
-            ],
-          },
-        ],
-        foreignKeys: [],
-      },
-      retriedWithTls: false,
-    });
-
-    try {
-      process.chdir(directory);
-      await runWizard();
-
-      const config = loadExistingSetupConfig(
-        join(directory, 'connector.config.yml'),
-        join(directory, '.env'),
+      vi.clearAllMocks();
+      resourceProbeMocks.probeInventoryResource.mockResolvedValueOnce({
+        unknownStatusValues: [],
+        wireContractViolationIds: [],
+        unservableImageIds: [],
+        unservableListingUrlIds,
+      });
+      promptMocks.select.mockImplementation(({ message }: { message: string }) => {
+        if (message.startsWith('Database type')) return Promise.resolve('postgres');
+        if (message.startsWith('Which table contains')) return Promise.resolve('products');
+        if (message.startsWith('Which column is the unique listing id')) {
+          return Promise.resolve('id');
+        }
+        if (message.startsWith('Which reverse proxy')) return Promise.resolve('bundled');
+        const fieldMatch = /^Which column contains the (\w+)\?$/.exec(message);
+        if (fieldMatch && ['title', 'price', 'currency'].includes(fieldMatch[1]!)) {
+          return Promise.resolve(fieldMatch[1]);
+        }
+        // Skips the dedicated listing-URL prompt: this merchant's column is
+        // named `handle`, which does not match any of suggest.ts's url-shaped
+        // patterns, so it only reaches `attributes.handle` through the manual
+        // "additional attributes" checkbox below — still a customer-URL alias
+        // `providerCustomerListingUrl` (packages/shared) reads.
+        return Promise.resolve('\0unmapped');
+      });
+      promptMocks.input.mockImplementation(({ message }: { message: string }) => {
+        if (message.startsWith('Host')) return Promise.resolve('database.example.com');
+        if (message.startsWith('Port')) return Promise.resolve('5432');
+        if (message.startsWith('Database name')) return Promise.resolve('catalog');
+        if (message.startsWith('PostgreSQL schema')) return Promise.resolve('public');
+        if (message.startsWith('Public DNS name')) {
+          return Promise.resolve('connector.merchant.example');
+        }
+        return Promise.resolve('reader');
+      });
+      promptMocks.password.mockResolvedValue('p@ss#word');
+      promptMocks.confirm.mockImplementation(({ message }: { message: string }) =>
+        Promise.resolve(!message.startsWith('Does this database require TLS')),
       );
-      expect(config.resources.inventory.attributes?.handle).toBe('"handle"');
-      expect(consoleLog).not.toHaveBeenCalledWith(
-        expect.stringContaining('No listing-URL column was mapped'),
-      );
-    } finally {
-      consoleLog.mockRestore();
-      process.chdir(previousDirectory);
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
+      promptMocks.checkbox.mockImplementation(({ message }: { message: string }) => {
+        if (message.startsWith('Select additional')) return Promise.resolve(['handle']);
+        return Promise.resolve([]);
+      });
+      vi.mocked(introspectDatabase).mockResolvedValueOnce({
+        db: db as never,
+        result: {
+          tables: [
+            {
+              name: 'products',
+              kind: 'table',
+              rowCount: 40,
+              columns: [
+                { name: 'id', type: 'uuid', nullable: false, isPrimaryKey: true },
+                { name: 'title', type: 'text', nullable: false, isPrimaryKey: false },
+                { name: 'price', type: 'numeric', nullable: false, isPrimaryKey: false },
+                { name: 'currency', type: 'varchar', nullable: false, isPrimaryKey: false },
+                { name: 'handle', type: 'text', nullable: true, isPrimaryKey: false },
+              ],
+            },
+          ],
+          foreignKeys: [],
+        },
+        retriedWithTls: false,
+      });
+
+      try {
+        process.chdir(directory);
+        await runWizard();
+
+        const config = loadExistingSetupConfig(
+          join(directory, 'connector.config.yml'),
+          join(directory, '.env'),
+        );
+        expect(config.resources.inventory.attributes?.handle).toBe('"handle"');
+        const missingUrlWarnings = consoleLog.mock.calls.filter(([message]) =>
+          String(message).includes('No listing-URL column was mapped'),
+        );
+        expect(missingUrlWarnings).toHaveLength(warns ? 1 : 0);
+        // A handle never takes the site origin, so setup does not ask for one.
+        expect(promptMocks.input).not.toHaveBeenCalledWith(
+          expect.objectContaining({ message: expect.stringContaining('Public site origin') }),
+        );
+      } finally {
+        consoleLog.mockRestore();
+        process.chdir(previousDirectory);
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('writes the operator-chosen unique listing id for a view with no id column', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
@@ -7280,8 +7432,20 @@ describe('runWizard', () => {
             rowCount: 1,
             columns: [
               { name: 'id', type: 'integer', nullable: false, isPrimaryKey: true },
-              { name: 'title', type: 'text', nullable: false, isPrimaryKey: false },
-              { name: 'currency', type: 'varchar', nullable: false, isPrimaryKey: false },
+              {
+                name: 'title',
+                type: 'USER-DEFINED',
+                isEnum: true,
+                nullable: false,
+                isPrimaryKey: false,
+              },
+              {
+                name: 'currency',
+                type: 'USER-DEFINED',
+                isEnum: true,
+                nullable: false,
+                isPrimaryKey: false,
+              },
             ],
           },
         ],

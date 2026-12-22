@@ -15,31 +15,41 @@ export interface RelationSuggestion {
   confidence: 'high' | 'medium' | 'low';
 }
 
+// Currency-suffixed price columns (`price_sar`, `sellingPriceUsd`).
+const CURRENCY_SUFFIX = '_?(sar|aed|usd|eur|gbp|kwd|qar|bhd|omr|egp|jod)';
+
 // Standard field mappings — ordered by priority
 const FIELD_PATTERNS: {
   target: string;
   patterns: RegExp[];
-  // Tried only when no column matched `patterns`, so a plain `title` column
-  // still beats a localised one regardless of column order.
-  fallbackPatterns?: RegExp[];
+  // Each stage is tried only when no column matched an earlier one, so a plain
+  // `title` column still beats a localised one regardless of column order.
+  fallbackStages?: RegExp[][];
   type: 'field' | 'attribute';
 }[] = [
   {
     target: 'title',
-    patterns: [/^title$/i, /^name$/i, /^product_?name$/i, /^listing_?name$/i],
+    patterns: [/^title$/i, /^name$/i, /^(product|listing|item)_?(name|title)$/i],
     // Bilingual catalogs (title_ar/title_en/name_ar/name_en, ...) have no plain
     // `title`, which left the required title unmapped on Enter (#32814).
-    fallbackPatterns: [/^(title|name|product_?name|listing_?name)_?(ar|en|arabic|english)$/i],
+    fallbackStages: [
+      [/^(title|name|(product|listing|item)_?(name|title))_?(ar|en|arabic|english)$/i],
+    ],
     type: 'field',
   },
   {
     target: 'price',
-    patterns: [/^price$/i, /^amount$/i, /^sale_?price$/i],
+    patterns: [/^price$/i, /^amount$/i, /^(sale|selling|current|final)_?price$/i],
     // `cost` is usually the merchant's acquisition cost, not the selling price,
     // so it only applies when no selling-price column exists, whatever the
     // physical column order (a `cost` declared before `price` published the
     // 40 SAR cost instead of the 95 SAR price, #39097).
-    fallbackPatterns: [/^cost$/i],
+    fallbackStages: [
+      [new RegExp(`^(price|(sale|selling|current|final)_?price)${CURRENCY_SUFFIX}$`, 'i')],
+      // A list price can sit above what is actually charged, so it yields to the above.
+      [new RegExp(`^(regular|unit|retail|list)_?price(${CURRENCY_SUFFIX})?$`, 'i')],
+      [/^cost$/i],
+    ],
     type: 'field',
   },
   { target: 'currency', patterns: [/^currency$/i, /^currency_?code$/i], type: 'field' },
@@ -126,13 +136,6 @@ export function isListingUrlColumn(columnName: string): boolean {
   return urlPatterns.some((pattern) => pattern.test(columnName));
 }
 
-/** True for a column name the wizard already suggests as `fields.price`. */
-export function isPriceColumnName(columnName: string): boolean {
-  const entry = FIELD_PATTERNS.find((candidate) => candidate.target === 'price');
-  const pricePatterns = [...(entry?.patterns ?? []), ...(entry?.fallbackPatterns ?? [])];
-  return pricePatterns.some((pattern) => pattern.test(columnName));
-}
-
 // Columns to suggest as published filter
 const PUBLISHED_PATTERNS = [
   /^published$/i,
@@ -191,9 +194,9 @@ export function suggestFieldMappings(columns: IntrospectedColumn[]): FieldSugges
   const usedColumns = new Set<string>();
 
   // First pass: match standard fields (high-priority)
-  for (const { target, patterns, fallbackPatterns, type } of FIELD_PATTERNS) {
+  for (const { target, patterns, fallbackStages, type } of FIELD_PATTERNS) {
     let matchedTarget = false;
-    for (const stage of [patterns, fallbackPatterns ?? []]) {
+    for (const stage of [patterns, ...(fallbackStages ?? [])]) {
       for (const col of columns) {
         if (matchedTarget) break;
         if (usedColumns.has(col.name)) continue;
@@ -225,6 +228,8 @@ export function suggestFieldMappings(columns: IntrospectedColumn[]): FieldSugges
       if (/Id$/.test(col.name) || /_id$/.test(col.name)) continue;
       // Skip timestamps
       if (/At$/.test(col.name) || /_at$/.test(col.name)) continue;
+      // A date is never a make/model/engine: claiming one would preselect it.
+      if (isTemporalColumn(col)) continue;
 
       for (const pattern of patterns) {
         if (pattern.test(col.name)) {
@@ -346,7 +351,10 @@ export function classifyRelationType(table: IntrospectedTable): RelationSuggesti
       // A binary column called `image` or `photo` is not an images[] source.
       // Keep this in sync with the relation picker so a bytea/geometry column
       // cannot turn a low-confidence relation into an auto-accepted image one.
-      isAttributeEligibleColumn(col) && IMAGE_COLUMN_PATTERNS.some((p) => p.test(col.name)),
+      // Nor is a `photo_date`.
+      isAttributeEligibleColumn(col) &&
+      !isTemporalColumn(col) &&
+      IMAGE_COLUMN_PATTERNS.some((p) => p.test(col.name)),
   );
   if (hasImageColumns) return 'images';
   if (table.columns.length <= 5) return 'features';
@@ -762,6 +770,23 @@ const NUMERIC_TYPES = new Set([
   'int8',
 ]);
 
+// Date and time types as information_schema / format_type name them, plus aliases.
+const TEMPORAL_TYPES = new Set([
+  'date',
+  'timestamp',
+  'timestamptz',
+  'timestamp without time zone',
+  'timestamp with time zone',
+  'time',
+  'timetz',
+  'time without time zone',
+  'time with time zone',
+]);
+
+export function isTemporalColumn(column: Pick<IntrospectedColumn, 'type'>): boolean {
+  return TEMPORAL_TYPES.has(column.type.trim().toLowerCase());
+}
+
 // USER-DEFINED types that report exactly like an enum in information_schema
 // (namespace outside pg_catalog) but are actually opaque extension types —
 // they cannot be safely rendered as a string attribute either. Extend as
@@ -770,7 +795,8 @@ const NON_ENUM_EXTENSION_UDT_NAMES = new Set(['geometry', 'geography']);
 
 /**
  * Whether a column is safe to expose as a free-form inventory attribute — the
- * text, booleans, numeric values, JSON, arrays, and enums are safe to expose.
+ * text, booleans, numeric values, dates and times, JSON, arrays, and enums are
+ * safe to expose.
  * Excludes binary and other opaque types (bytea, tsvector, geometry/geography,
  * and arrays of those): node-postgres returns those as Buffers or other
  * non-JSON-safe values, and `JSON.stringify` mangles a Buffer into
@@ -783,6 +809,7 @@ export function isAttributeEligibleColumn(
   if (isTextColumn(column)) return true;
   if (normalizedType === 'boolean' || normalizedType === 'bool') return true;
   if (NUMERIC_TYPES.has(normalizedType)) return true;
+  if (isTemporalColumn(column)) return true;
   if (normalizedType === 'json' || normalizedType === 'jsonb') {
     return true;
   }
@@ -795,6 +822,20 @@ export function isAttributeEligibleColumn(
     return !NON_ENUM_EXTENSION_UDT_NAMES.has(udtName);
   }
   return false;
+}
+
+/**
+ * Array or JSON column on the listing table named for tags or features. Setup
+ * offers it as searchable: search compares its text form.
+ */
+export function isTagListColumn(
+  column: Pick<IntrospectedColumn, 'name' | 'type' | 'udtName'>,
+): boolean {
+  return (
+    /(?:tag|feature)/i.test(column.name) &&
+    ['array', 'json', 'jsonb'].includes(column.type.trim().toLowerCase()) &&
+    isAttributeEligibleColumn(column)
+  );
 }
 
 /**

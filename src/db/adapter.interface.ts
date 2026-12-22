@@ -100,7 +100,7 @@ export interface SearchableColumnsProbeQuery {
   columns: string[];
   /**
    * `type: string` filter columns. Probed with `${column}::text ILIKE` to
-   * match the live `=` branch (#26694). Searchable `columns` stay uncast.
+   * match the live `=` branch (#26694).
    */
   filterColumns?: string[];
   /**
@@ -178,10 +178,9 @@ export interface DatabaseAdapter {
    * without reading a single row of the
    * merchant's table. Mirrors {@link queryRelation}'s `WHERE FALSE` pattern:
    * operator resolution happens during parse analysis, before the planner
-   * folds the `WHERE FALSE` constant. Searchable columns stay uncast so a
-   * non-text mapping (integer, uuid, date) still raises Postgres `42883`;
-   * filter columns use the same `::text` cast as the live `=` branch
-   * (#26694, #27056). Never costs a sequential scan of a large production
+   * folds the `WHERE FALSE` constant. Searchable and filter columns use the
+   * same `::text` casts as live search and the live `=` branch (#26694,
+   * #27056). Never costs a sequential scan of a large production
    * table (#26342).
    */
   probeSearchableColumns(query: SearchableColumnsProbeQuery): Promise<void>;

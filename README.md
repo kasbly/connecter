@@ -148,6 +148,9 @@ column stays inclusive at a sub-second checkpoint. Whole-second and millisecond
 cutoffs stay integers. Omit `updatedAtEpoch` for PostgreSQL timestamp/date
 columns and for text columns that already store ISO dates.
 
+A `date` column published as an attribute or related-table value is emitted as
+the calendar day (`2027-01-05`); timestamps are emitted as ISO instants.
+
 | Parameter       | Type            | Description                                                                                                                                                         |
 | --------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `pageSize`      | number          | Items per page (1-100, default 20)                                                                                                                                  |
@@ -326,7 +329,8 @@ resources:
       year: 'year' # Unquoted = lowercase column
       fuelType: '"fuelType"'
 
-    # Text columns for ILIKE search (OR logic across columns)
+    # Columns for ILIKE search (OR logic across columns). Array and JSON
+    # tag/feature columns are matched against their text form.
     searchableColumns:
       - 'title'
       - '"makeEn"'

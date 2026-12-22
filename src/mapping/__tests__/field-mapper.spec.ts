@@ -10,12 +10,14 @@ import {
   mapRowToInventoryItem,
   normalizeImageUrls,
   normalizeListingUrl,
+  getUnservableListingUrlValues,
   normalizeStatusValue,
   resolveColumnValue,
   resolveInventoryStatus,
   toStatusValueToken,
   validateInventoryItemWireContract,
 } from '../field-mapper.js';
+import { parseDateAsUtcMidnight, parseZoneLessTimestampAsUtc } from '../../db/postgres.adapter.js';
 import type { InventoryResourceConfig, StatusValuesConfig } from '../../config/config.types.js';
 
 const baseConfig: InventoryResourceConfig = {
@@ -90,6 +92,32 @@ describe('mapRowToInventoryItem', () => {
     expect(
       normalizeListingUrl('//untrusted.example/honda-civic', 'https://shop.example.com'),
     ).toBeUndefined();
+  });
+
+  it('publishes a handle unchanged instead of joining it to the origin', () => {
+    const config: InventoryResourceConfig = {
+      ...baseConfig,
+      attributes: { handle: 'slug' },
+    };
+    const row = { id: '1', title: 'Test', price: 100, slug: 'blue-shirt' };
+
+    for (const imageUrlPrefix of ['https://shop.example.com', undefined]) {
+      const resource = { ...config, imageUrlPrefix };
+      expect(mapRowToInventoryItem(row, resource, new Map()).attributes).toEqual({
+        handle: 'blue-shirt',
+      });
+      expect(getUnservableListingUrlValues(row, resource)).toEqual(['blue-shirt']);
+    }
+    expect(
+      getUnservableListingUrlValues({ ...row, slug: 'https://shop.example.com/p/1' }, config),
+    ).toEqual([]);
+    // A working permalink makes the slug harmless.
+    expect(
+      getUnservableListingUrlValues(
+        { ...row, permalink: 'https://shop.example.com/products/blue-shirt' },
+        { ...config, attributes: { url: 'permalink', handle: 'slug' } },
+      ),
+    ).toEqual([]);
   });
 
   it('handles literal string values in config', () => {
@@ -1321,6 +1349,71 @@ describe('getRequiredColumns', () => {
     };
 
     expect(getRequiredColumns(configWithRelations)).toContain('"slug"');
+  });
+});
+
+describe('date and time values (#43659)', () => {
+  const config: InventoryResourceConfig = {
+    ...baseConfig,
+    updatedAtColumn: 'updated_on',
+    attributes: { available_from: 'available_from', starts: 'starts' },
+    relations: {
+      sessions: {
+        table: 'sessions',
+        foreignKey: 'car_id',
+        referenceKey: 'id',
+        fields: { day: 'day' },
+      },
+      features: {
+        table: 'open_days',
+        foreignKey: 'car_id',
+        referenceKey: 'id',
+        fields: { day: 'day' },
+        flatten: 'day',
+      },
+    },
+  };
+  const map = (row: Record<string, unknown>, day: unknown) =>
+    mapRowToInventoryItem(
+      { id: '1', title: 'Tour', price: 10, ...row },
+      config,
+      new Map([
+        ['sessions', new Map([['1', [{ day }]]])],
+        ['features', new Map([['1', [{ day }]]])],
+      ]),
+    );
+
+  it('publishes a DATE as a calendar day and leaves timestamps as instants', () => {
+    const day = parseDateAsUtcMidnight('2027-01-05');
+    const result = map(
+      {
+        available_from: day,
+        starts: parseZoneLessTimestampAsUtc('2027-01-05 00:00:00'),
+        updated_on: day,
+      },
+      day,
+    );
+
+    expect(JSON.parse(JSON.stringify(result.attributes))).toEqual({
+      available_from: '2027-01-05',
+      starts: '2027-01-05T00:00:00.000Z',
+      sessions: [{ day: '2027-01-05' }],
+      features: ['2027-01-05'],
+    });
+    expect(result.updatedAt).toBe('2027-01-05T00:00:00.000Z');
+  });
+
+  it('publishes a flattened timestamp as an ISO instant and drops an invalid date', () => {
+    const at = (day: unknown) => map({}, day).attributes['features'];
+    expect(at(new Date('2027-01-05T10:30:00Z'))).toEqual(['2027-01-05T10:30:00.000Z']);
+    expect(at(new Date(Number.NaN))).toEqual([]);
+  });
+
+  it('leaves infinity and out-of-range dates to serialise as null', () => {
+    for (const value of ['infinity', '300000-01-01']) {
+      const result = map({ available_from: parseDateAsUtcMidnight(value) }, null);
+      expect(JSON.parse(JSON.stringify(result.attributes)).available_from).toBeNull();
+    }
   });
 });
 

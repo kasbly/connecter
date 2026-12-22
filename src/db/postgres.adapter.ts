@@ -14,6 +14,7 @@ import type {
   ColumnInfo,
 } from './adapter.interface.js';
 import {
+  CalendarDate,
   normalizeStatusValue,
   STATUS_VALUE_BTRIM_CHARS_SQL,
   statusValueCaseFoldSql,
@@ -52,10 +53,15 @@ pg.types.setTypeParser(pg.types.builtins.TIMESTAMP, parseZoneLessTimestampAsUtc)
  * 2026-12-10 published `2026-12-09T23:00:00.000Z` while the cutoff in
  * {@link PostgresAdapter.query} compares it at UTC midnight. Parse it at UTC
  * midnight so the wire `updatedAt` matches the SQL cutoff (#38180, #40408).
- * Special values (`infinity` / `-infinity`) pass through unchanged.
+ * Special values (`infinity` / `-infinity`) pass through unchanged. The result
+ * is a {@link CalendarDate}, so a published attribute stays a calendar day.
  */
 export function parseDateAsUtcMidnight(value: string): unknown {
-  return parseDateInProcessTimeZone(value.replace(/^(\d+-\d{2}-\d{2})/, '$1 00:00:00+00'));
+  const parsed = parseDateInProcessTimeZone(value.replace(/^(\d+-\d{2}-\d{2})/, '$1 00:00:00+00'));
+  // A year beyond the JavaScript range parses as an Invalid Date; leave it be.
+  return parsed instanceof Date && Number.isFinite(parsed.getTime())
+    ? new CalendarDate(parsed.getTime())
+    : parsed;
 }
 
 pg.types.setTypeParser(pg.types.builtins.DATE, parseDateAsUtcMidnight);
@@ -175,6 +181,16 @@ function unpaddedRelationKey(value: unknown): string {
 
 function escapeLikePattern(value: unknown): string {
   return String(value).replace(/[\\%_]/g, '\\$&');
+}
+
+/**
+ * Free-text predicate for one searchable expression, shared by live search and
+ * the health probe. An array or JSON column has no `ILIKE` operator (42883), so
+ * its text form is compared. The parentheses keep `::text` applying to the whole
+ * of a hand-written expression, not just its last operand.
+ */
+function searchableTextMatch(column: string): string {
+  return `(${escapeRawFragmentPlaceholders(column)})::text ILIKE ? ESCAPE '\\'`;
 }
 
 /**
@@ -487,9 +503,7 @@ export class PostgresAdapter implements DatabaseAdapter {
           for (let i = 0; i < groupConditions.length; i++) {
             const sc = groupConditions[i]!;
             const method = i === 0 ? 'whereRaw' : 'orWhereRaw';
-            this[method](`${escapeRawFragmentPlaceholders(sc.column)} ILIKE ? ESCAPE '\\'`, [
-              `%${escapeLikePattern(sc.value)}%`,
-            ]);
+            this[method](searchableTextMatch(sc.column), [`%${escapeLikePattern(sc.value)}%`]);
           }
         });
       }
@@ -725,15 +739,13 @@ export class PostgresAdapter implements DatabaseAdapter {
     // Same OR-within-the-group shape `applyBaseFilterAndConditions` gives a
     // real search: any configured column may resolve `ILIKE`, so all of them
     // must be checked in one statement rather than short-circuiting on the
-    // first. Searchable columns stay uncast (live search has no `::text`).
-    // String-filter columns use `${column}::text ILIKE`, matching the live
-    // `=` branch, so enum/integer status can pass `/health` (#26694, #27056).
+    // first. Searchable columns use the live search predicate. String-filter
+    // columns use `${column}::text ILIKE`, matching the live `=` branch, so
+    // enum/integer status can pass `/health` (#26694, #27056).
     // Range columns use the same CASE expression as the live path, ensuring
     // placeholders such as `N/A` never reach a numeric cast (#29552).
     const searchClause = [
-      ...query.columns.map(
-        (column) => `${escapeRawFragmentPlaceholders(column)} ILIKE ? ESCAPE '\\'`,
-      ),
+      ...query.columns.map(searchableTextMatch),
       ...filterColumns.map(
         (column) => `${escapeRawFragmentPlaceholders(column)}::text ILIKE ? ESCAPE '\\'`,
       ),
