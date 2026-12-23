@@ -278,6 +278,7 @@ export async function introspectTables(db: Knex, schema: string): Promise<Intros
           }>(
             `SELECT a.attname AS column_name,
                     CASE WHEN t.typtype = 'e' THEN 'USER-DEFINED'
+                         WHEN t.typtype = 'b' AND t.typelem <> 0 AND t.typlen = -1 THEN 'ARRAY'
                          ELSE pg_catalog.format_type(a.atttypid, NULL)
                     END AS data_type,
                     t.typname AS udt_name,

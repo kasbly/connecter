@@ -5,6 +5,7 @@ vi.mock('knex', () => ({ default: knexMock }));
 
 import { introspectDatabase } from '../introspect.js';
 import {
+  assignAttributeKeys,
   suggestFieldMappings,
   suggestIdColumn,
   suggestUpdatedAtColumn,
@@ -195,7 +196,7 @@ describe('suggestFieldMappings', () => {
       col('makeEn', 'text'),
       col('makeAr', 'text'),
       col('engineSize', 'numeric'),
-      col('enginePower', 'numeric'),
+      col('engineType', 'text'),
     ];
 
     const attributes = suggestFieldMappings(columns).filter(
@@ -206,6 +207,39 @@ describe('suggestFieldMappings', () => {
       expect.objectContaining({ columnName: 'makeEn', suggestedMapping: 'make' }),
       expect.objectContaining({ columnName: 'engineSize', suggestedMapping: 'enginePower' }),
     ]);
+  });
+
+  it.each([
+    ['fuelType', 'fuel_type', [col('fuel_economy', 'numeric'), col('fuel_type')]],
+    ['fuelType', 'fuel', [col('fuel_card'), col('fuel')]],
+    ['make', 'make', [col('brand'), col('make')]],
+    ['make', 'brand', [col('make_notes'), col('brand')]],
+    ['model', 'model', [col('model_code'), col('model')]],
+    ['color', 'color', [col('colour'), col('color')]],
+    ['kilometers', 'kilometers', [col('mileage', 'integer'), col('kilometers', 'integer')]],
+    [
+      'enginePower',
+      'engine_power',
+      [col('engine_size', 'numeric'), col('engine_power', 'numeric')],
+    ],
+  ])(
+    'gives %s to the exact column %s over an earlier loose match (#44052)',
+    (target, name, cols) => {
+      const suggestions = suggestFieldMappings(cols);
+
+      expect(
+        suggestions.filter((s) => s.suggestedMapping === target).map((s) => s.columnName),
+      ).toEqual([name]);
+    },
+  );
+
+  it('never claims a numeric column as the fuel type (#44052)', () => {
+    const suggestions = suggestFieldMappings([
+      col('fuel_economy', 'numeric'),
+      col('fuel_type', 'integer'),
+    ]);
+
+    expect(suggestions.some((s) => s.suggestedMapping === 'fuelType')).toBe(false);
   });
 
   it.each(['powerWatts', 'power_watts', 'powerVolts', 'power_amps', 'powerBtu'])(
@@ -310,6 +344,19 @@ describe('suggestFieldMappings', () => {
     expect(attrNames).not.toContain('tenantId');
     expect(attrNames).not.toContain('createdAt');
     expect(attrNames).not.toContain('updatedAt');
+  });
+});
+
+describe('assignAttributeKeys (#44052)', () => {
+  it('skips a later column, with a note, when its own name is already the key of another', () => {
+    const { keyByColumn, notes } = assignAttributeKeys({
+      selectedColumns: ['permalink', 'url'],
+      suggestedAttributes: new Map([['permalink', 'url']]),
+      listingUrlColumn: undefined,
+    });
+
+    expect([...keyByColumn]).toEqual([['permalink', 'url']]);
+    expect(notes).toEqual([expect.stringContaining('column "url" was not published')]);
   });
 });
 
@@ -482,6 +529,27 @@ describe('getInStockFilterDefault', () => {
       true,
     );
     expect(getInStockFilterDefault('"qty" >= 5', '"qty"', '"qty" > 0')).toBe(false);
+  });
+
+  it.each([
+    '("stock" > 0 OR "backorder" = true) AND "published" = true',
+    '"stock" > 0 OR "backorder" = true',
+    'published = true AND (stock > 0 OR backorder = true)',
+    'STOCK >= 5',
+    '"stock" > 0 AND "published" = true OR "backorder" = true',
+    "note <> 'it''s gone' AND (stock > 0 OR backorder = true)",
+    "-- merchant's rule\n(stock > 0 OR backorder = true)",
+  ])('defaults to No when the column is used outside a top-level AND clause: %s', (filter) => {
+    expect(getInStockFilterDefault(filter, '"stock"', '"stock" > 0')).toBe(false);
+  });
+
+  it.each([
+    'published = true AND stock > 0',
+    "note <> 'out of stock'",
+    '"stock_status" = 1 AND backorder_stock > 0',
+    '-- stock rules live in the view\npublished = true',
+  ])('defaults to Yes for a top-level clause or an unmentioned column: %s', (filter) => {
+    expect(getInStockFilterDefault(filter, '"stock"', '"stock" > 0')).toBe(true);
   });
 });
 

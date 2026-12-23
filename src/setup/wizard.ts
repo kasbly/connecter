@@ -58,11 +58,18 @@ import {
   isAttributeEligibleColumn,
   isTemporalColumn,
   isTagListColumn,
+  assignAttributeKeys,
   isListingUrlColumn,
-  IMAGE_TYPE_COLUMN_PATTERNS,
   type FilterableColumnSuggestion,
   type RelationSuggestion,
 } from './suggest.js';
+import {
+  isImageUrlColumn,
+  mapRelationFields,
+  pickFlattenColumn,
+  pickImageUrlColumn,
+  readSavedRelation,
+} from './relation-columns.js';
 import {
   normalizeStatusValue,
   toStatusValueToken,
@@ -772,61 +779,6 @@ async function collectTrustedProxies(
 
 const SKIP_MANUAL_RELATION = '\0none';
 
-// Several columns can match the url/name heuristics (`thumbnail_url` + `url`,
-// `filename` + `name`). Prefer the canonical column over the lookalike so
-// neither the pre-checked default nor the saved `imageUrlField`/`flatten`
-// binds to a thumbnail or file name by ordinal position (#32460).
-function pickPreferredColumn<T extends { name: string }>(
-  columns: readonly T[],
-  matches: RegExp,
-  exact: RegExp,
-  lookalike: RegExp,
-): T | undefined {
-  const candidates = columns.filter((col) => matches.test(col.name));
-  return (
-    candidates.find((col) => exact.test(col.name)) ??
-    candidates.find((col) => !lookalike.test(col.name)) ??
-    candidates[0]
-  );
-}
-
-type ImageColumnCandidate = { name: string; type: string; udtName?: string | undefined };
-
-/**
- * Whether a child column can hold the image URL / site-relative path. `url`
- * and `src` names always qualify; the bare `image`/`photo`/`picture`/
- * `thumbnail` names the relation classifier uses to detect a photo table
- * qualify only when the column is text or JSON — a `bytea` `image` is binary
- * and cannot become an `imageUrlField` (#32981). The type-discriminator names
- * (`image_type`, `photo_type`, `type`, ...) share the `image`/`photo` prefix but
- * hold `gallery`/`thumbnail` labels, never a URL, so they never qualify.
- */
-function isImageUrlColumn(col: ImageColumnCandidate): boolean {
-  if (IMAGE_TYPE_COLUMN_PATTERNS.some((pattern) => pattern.test(col.name))) return false;
-  if (/url$/i.test(col.name) || /^src$/i.test(col.name)) return true;
-  if (!/^(image|photo|picture|thumbnail)/i.test(col.name) || /_id$/i.test(col.name)) return false;
-  const type = col.type.trim().toLowerCase();
-  return isTextColumn(col) || type === 'json' || type === 'jsonb';
-}
-
-function pickImageUrlColumn<T extends ImageColumnCandidate>(columns: readonly T[]): T | undefined {
-  return pickPreferredColumn(
-    columns.filter(isImageUrlColumn),
-    /./,
-    /^(url|src)$/i,
-    /thumb|preview|icon/i,
-  );
-}
-
-function pickFlattenColumn<T extends { name: string }>(columns: readonly T[]): T | undefined {
-  return pickPreferredColumn(
-    columns,
-    /name|value|label/i,
-    /^(name|value|label)$/i,
-    /file_?name|filename/i,
-  );
-}
-
 export const EMPTY_RELATION_FK_HINT =
   'No foreign keys point at this table/view. Photos stored in a child table have to be added here, or as a row-level images column.';
 
@@ -858,23 +810,26 @@ async function collectConfiguredRelation(options: {
   const relationName =
     existingRelationName ?? `${suggestion.table}__${suggestion.foreignKeyColumn}`;
 
+  const saved = readSavedRelation(existingRelation, relTable.columns);
+  const relationType = saved.relationType ?? suggestion.relationType;
+
   // A type/kind/category-like column (e.g. Image.type) distinguishes
   // customer-facing gallery/featured photos from thumbnails, icons, and
   // invoices the same table can also store — detect it up front so it can
   // both be offered in the "expose" checkbox below and drive the filter
   // prompt further down.
-  const typeColumn =
-    suggestion.relationType === 'images' ? suggestImageTypeColumn(relTable.columns) : null;
+  const typeColumn = relationType === 'images' ? suggestImageTypeColumn(relTable.columns) : null;
   // `_at` dates stay hidden here as they do in the row attribute list.
   const isExposable = (col: IntrospectedColumn) =>
     isAttributeEligibleColumn(col) && !(isTemporalColumn(col) && /(At|_at)$/.test(col.name));
   const selectableColumns = relTable.columns.filter((col) => {
+    if (saved.columnNames.has(col.name)) return true;
     if (col.name === suggestion.foreignKeyColumn || col.isPrimaryKey) return false;
     // Only the URL field (via `imageUrlField`) and the type column (via
     // `filter`) ever influence a mapped item for an images relation —
     // every other column would be queried and then silently discarded,
     // which reads as "expose" without exposing anything (#27231).
-    if (suggestion.relationType === 'images') {
+    if (relationType === 'images') {
       return isImageUrlColumn(col) || col.name === typeColumn;
     }
     // Same text/numeric/enum allowlist as row attributes — bytea/geometry
@@ -882,9 +837,9 @@ async function collectConfiguredRelation(options: {
     return isExposable(col);
   });
   const defaultColumn =
-    suggestion.relationType === 'images'
+    relationType === 'images'
       ? pickImageUrlColumn(selectableColumns)
-      : suggestion.relationType === 'features'
+      : relationType === 'features'
         ? // Date and time columns are offered unticked.
           pickFlattenColumn(selectableColumns.filter((col) => !isTemporalColumn(col)))
         : undefined;
@@ -906,16 +861,21 @@ async function collectConfiguredRelation(options: {
       name: col.name,
       value: col.name,
       checked:
-        Boolean(existingRelation?.fields[col.name]) ||
-        col.name === defaultColumn?.name ||
-        col.name === typeColumn,
+        saved.columnNames.has(col.name) ||
+        (saved.needsDefaults && (col.name === defaultColumn?.name || col.name === typeColumn)),
     })),
   });
   const selectedColumnNames = new Set(selectedColumns);
-  const fieldsMap: Record<string, string> = {};
-  for (const col of selectableColumns) {
-    if (!selectedColumnNames.has(col.name)) continue;
-    fieldsMap[col.name] = quoteIfNeeded(col.name);
+  const { fieldsMap, aliasByColumn } = mapRelationFields(
+    saved,
+    selectableColumns.map((col) => col.name).filter((name) => selectedColumnNames.has(name)),
+    quoteIfNeeded,
+  );
+  if (Object.keys(fieldsMap).length === 0) {
+    console.log(
+      `\nNote: no columns selected from ${suggestion.table}, so the relation is not added.`,
+    );
+    return undefined;
   }
 
   const relation: RelationConfig = {
@@ -931,12 +891,16 @@ async function collectConfiguredRelation(options: {
       : {}),
   };
 
-  if (suggestion.relationType === 'images') {
+  if (relationType === 'images') {
     const urlCol = pickImageUrlColumn(
       relTable.columns.filter((c) => selectedColumnNames.has(c.name)),
     );
-    if (urlCol) {
-      relation['imageUrlField'] = urlCol.name;
+    const imageUrlField =
+      saved.selector !== undefined && Object.hasOwn(fieldsMap, saved.selector)
+        ? saved.selector
+        : urlCol && aliasByColumn.get(urlCol.name);
+    if (imageUrlField !== undefined) {
+      relation['imageUrlField'] = imageUrlField;
     }
 
     const orderColumn = relation.orderBy
@@ -1055,14 +1019,24 @@ async function collectConfiguredRelation(options: {
         }
       }
     }
-  } else if (suggestion.relationType === 'features') {
+  } else if (relationType === 'features') {
     const nameCol = pickFlattenColumn(
       relTable.columns.filter((c) => selectedColumnNames.has(c.name)),
     );
+    // A saved `flatten` stays while its column is ticked and no column was added.
+    const keepSavedFlatten =
+      saved.selectorColumn != null &&
+      selectedColumnNames.has(saved.selectorColumn) &&
+      selectedColumns.every((name) => saved.columnNames.has(name));
     // Flattening publishes only one field. Keep multiple selected columns as
     // relation objects so every column offered as "expose" reaches the item.
-    if (nameCol && Object.keys(fieldsMap).length === 1) {
-      relation['flatten'] = nameCol.name;
+    const flatten = keepSavedFlatten
+      ? saved.selector
+      : nameCol && Object.keys(fieldsMap).length === 1
+        ? aliasByColumn.get(nameCol.name)
+        : undefined;
+    if (flatten !== undefined) {
+      relation['flatten'] = flatten;
       // Keep this explicit in generated config. Runtime also treats omitted
       // legacy values as enabled so upgraded connectors gain the behavior.
       const joinTypesComparable = areJoinColumnsComparable(
@@ -1088,7 +1062,7 @@ async function collectConfiguredRelation(options: {
   // flatten/generic relation's runtime *output* attribute is published
   // under a separate, stable semantic name instead — the disambiguated
   // key is an internal collision guard, not a customer-facing name.
-  if (suggestion.relationType === 'features' || suggestion.relationType === 'generic') {
+  if (relationType === 'features' || relationType === 'generic') {
     const basePublishedName =
       existingRelation?.publishAs ??
       derivePublishedRelationName(suggestion.table, selectedTableName);
@@ -1597,6 +1571,21 @@ export async function runWizard(): Promise<void> {
     });
   }
 
+  // Resolve the final row-attribute keys first: filters are named after the key
+  // each column is published under, and relations must not reuse one.
+  const { keyByColumn: attributeKeyByColumn, notes } = assignAttributeKeys({
+    selectedColumns: additionalAttributes,
+    suggestedAttributes,
+    listingUrlColumn,
+  });
+  notes.forEach((note) => console.log(note));
+  const attributes: Record<string, string> = listingUrlColumn
+    ? { url: quoteIfNeeded(listingUrlColumn) }
+    : {};
+  for (const [columnName, key] of attributeKeyByColumn) {
+    attributes[key] = quoteIfNeeded(columnName);
+  }
+
   // Step 3b: Searchable Columns
   console.log('\nStep 3b: Search Configuration');
   const searchSuggestions = suggestSearchableColumns(selectedTable.columns);
@@ -1643,7 +1632,20 @@ export async function runWizard(): Promise<void> {
   const filterSuggestions = suggestFilterableColumns(
     selectedTable.columns,
     [
-      ...suggestions.filter((suggestion) => suggestion.mappingType === 'attribute'),
+      // A filter must read the same column as the attribute of the same name, so
+      // drop a suggestion whose key another column publishes (#44052).
+      ...suggestions.filter(
+        (suggestion) =>
+          suggestion.mappingType === 'attribute' &&
+          (attributes[suggestion.suggestedMapping] ?? quoteIfNeeded(suggestion.columnName)) ===
+            quoteIfNeeded(suggestion.columnName),
+      ),
+      ...[...attributeKeyByColumn].map(([columnName, suggestedMapping]) => ({
+        columnName,
+        suggestedMapping,
+        confidence: 'medium' as const,
+        mappingType: 'attribute' as const,
+      })),
       ...Object.entries(fieldMappings)
         .filter(([, columnExpr]) => !columnExpr.startsWith("'"))
         .map(([suggestedMapping, columnExpr]) => ({
@@ -1653,7 +1655,7 @@ export async function runWizard(): Promise<void> {
           mappingType: 'field' as const,
         })),
     ],
-    additionalAttributes,
+    [...attributeKeyByColumn.keys()],
   );
 
   let selectedFilters: FilterableColumnSuggestion[] = [];
@@ -1665,7 +1667,14 @@ export async function runWizard(): Promise<void> {
         value: f.filterName,
         checked:
           (f.filterName === 'status' && Boolean(fieldMappings.status)) ||
-          (sameTable ? Boolean(existingInventory.filterableColumns?.[f.filterName]) : true),
+          (sameTable
+            ? Boolean(existingInventory.filterableColumns?.[f.filterName]) ||
+              // The saved attribute read another column, so this filter could
+              // not be offered under its name before (#44052).
+              (attributes[f.filterName] === quoteIfNeeded(f.columnName) &&
+                (existingInventory.attributes?.[f.filterName] ?? attributes[f.filterName]) !==
+                  attributes[f.filterName])
+            : true),
       })),
     });
     const selectedNames = new Set(filterChoiceNames);
@@ -1683,10 +1692,9 @@ export async function runWizard(): Promise<void> {
   // Top-level AND clauses of the old filter; null when it cannot be split safely.
   const existingClauses = existingBaseFilter ? splitTopLevelAndClauses(existingBaseFilter) : [];
   const existingClauseKeys = new Set((existingClauses ?? []).map(normalizeFilterClause));
+  // Only a top-level AND clause is a saved "Yes"; the same text inside an OR is not.
   const existingHasClause = (expression: string): boolean =>
-    existingBaseFilter !== undefined &&
-    (existingClauseKeys.has(normalizeFilterClause(expression)) ||
-      existingBaseFilter.includes(expression));
+    existingClauseKeys.has(normalizeFilterClause(expression));
   // Clauses the wizard asks about below; every other clause is the merchant's own.
   const detectedClauseKeys = new Set<string>();
 
@@ -1714,9 +1722,9 @@ export async function runWizard(): Promise<void> {
     const exposeInStock = await confirm({
       message: `Only expose in-stock items? (detected column: ${inStockFilter.column})`,
       default:
-        existingHasClause(stockFilterExpression) ||
+        !sameTable ||
         getInStockFilterDefault(
-          existingConfig?.resources.inventory.baseFilter,
+          existingBaseFilter,
           quoteIfNeeded(inStockFilter.column),
           stockFilterExpression,
         ),
@@ -1766,39 +1774,6 @@ export async function runWizard(): Promise<void> {
   }
   const baseFilter = baseFilterParts.length > 0 ? baseFilterParts.join(' AND ') : undefined;
 
-  // Reserve the final row-attribute keys before naming relations. Include
-  // canonical targets and preserved custom mappings so no child table can
-  // overwrite an attribute selected (or retained) by this setup run.
-  const attributes: Record<string, string> = {};
-  if (listingUrlColumn) {
-    attributes['url'] = quoteIfNeeded(listingUrlColumn);
-  }
-  for (const attrName of additionalAttributes) {
-    // suggestedAttributes only has one entry per target: suggestFieldMappings
-    // stops at the first matching column, so a second URL-shaped column
-    // manually checked here (e.g. `permalink` alongside an already-suggested
-    // `url`) has no entry there and would otherwise publish under its own raw
-    // column name instead of the canonical `attributes.url` key that
-    // `resolvePublicListingUrl` reads (#28246).
-    let target =
-      suggestedAttributes.get(attrName) ?? (isListingUrlColumn(attrName) ? 'url' : attrName);
-    // The merchant already picked the listing page in Step 3a, so
-    // `attributes.url` is reserved for it. A prechecked supplier/other URL
-    // column must not overwrite that choice (#39098): it keeps its own column
-    // name, or is skipped when that name is `url` itself.
-    if (target === 'url' && listingUrlColumn) {
-      if (attrName === 'url') {
-        console.log(
-          `Note: column "${attrName}" was not published as an attribute because ` +
-            `attributes.url is reserved for the listing page you selected ("${listingUrlColumn}").`,
-        );
-        continue;
-      }
-      target = attrName;
-    }
-    attributes[target] = quoteIfNeeded(attrName);
-  }
-
   // Carry forward an existing attributes key only when no column in this
   // run's schema even offers it as a checkbox candidate. `additionalAttributes`
   // already lets the merchant deselect any suggested attribute (including a
@@ -1824,6 +1799,9 @@ export async function runWizard(): Promise<void> {
     existingConfig?.resources.inventory.attributes ?? {},
   )) {
     if (key === 'url' || key in attributes || reachableAttributeTargets.has(key)) continue;
+    // A column saved under its own name had a checkbox, so leaving it unticked
+    // is deliberate even when its suggested key differs.
+    if (unmappedColumns.some((c) => c.name === key && quoteIfNeeded(c.name) === column)) continue;
     // Another table, or a column since dropped or renamed, would put a
     // `column does not exist` error into the pre-save probe's SELECT list and
     // block setup for good (#35653). Drop it and say so.
@@ -2262,7 +2240,9 @@ export async function runWizard(): Promise<void> {
   const carriedForwardFilterableColumns = Object.fromEntries(
     Object.entries(existingConfig?.resources.inventory.filterableColumns ?? {}).filter(
       ([key, filter]) => {
-        if (maxFilterSuggestions.some((f) => f.filterName === key)) return false;
+        if ([...maxFilterSuggestions, ...filterSuggestions].some((f) => f.filterName === key)) {
+          return false;
+        }
         // Same guard as the attributes carry-forward: a filter on a column
         // this table lacks would fail the pre-save probe (#35653).
         if (!carriedColumnStillApplies(filter.column, sameTable, selectedTable.columns)) {

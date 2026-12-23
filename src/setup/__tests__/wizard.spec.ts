@@ -5116,6 +5116,49 @@ describe('runWizard', () => {
       expect(baseFilter).toBeUndefined();
     });
 
+    const backorderColumns = [
+      { name: 'stock', type: 'integer' },
+      { name: 'backorder', type: 'boolean' },
+      { name: 'published', type: 'boolean' },
+      { name: 'preorder', type: 'boolean' },
+      { name: 'deleted_at', type: 'timestamp' },
+    ];
+
+    it.each([
+      [
+        '("stock" > 0 OR "backorder" = true) AND "published" = true',
+        '"published" = true AND ("stock" > 0 OR "backorder" = true)',
+      ],
+      ['"stock" > 0 OR "backorder" = true', '("stock" > 0 OR "backorder" = true)'],
+      [
+        'published = true AND (stock > 0 OR backorder = true)',
+        '"published" = true AND (stock > 0 OR backorder = true)',
+      ],
+      [
+        '"published" = true OR "preorder" = true',
+        '"stock" > 0 AND ("published" = true OR "preorder" = true)',
+      ],
+      [
+        '"deleted_at" IS NULL OR "preorder" = true',
+        '"stock" > 0 AND ("deleted_at" IS NULL OR "preorder" = true)',
+      ],
+    ])('does not narrow an OR filter when Enter is pressed on a rerun: %s', async (saved, kept) => {
+      const { baseFilter } = await rerunWithBaseFilter(saved, backorderColumns);
+
+      expect(baseFilter).toBe(kept);
+    });
+
+    it('keeps the in-stock default for a new table when the old filter used stock inside an OR', async () => {
+      const { baseFilter } = await rerunWithBaseFilter(
+        '"stock" > 0 OR "backorder" = true',
+        backorderColumns,
+        undefined,
+        { configTable: 'old_products' },
+      );
+
+      expect(baseFilter).toBe('"published" = true AND "stock" > 0 AND "deleted_at" IS NULL');
+    });
+
     describe('safety defaults when the rerun picks another table (#43245)', () => {
       const catalogColumns = [
         { name: 'is_active', type: 'boolean' },
@@ -5335,6 +5378,117 @@ describe('runWizard', () => {
             message: expect.stringContaining('values on product_images'),
           }),
         );
+      });
+
+      const savedRelationRerun = (
+        table: string,
+        columns: string[],
+        relation: RelationConfig,
+        foreignKey = true,
+      ) =>
+        rerunWithBaseFilter(
+          '',
+          [],
+          (message, fallback) => message.startsWith('Add relation:') || fallback,
+          {
+            extraYaml: relationYaml({ saved: relation }),
+            relatedTables: [
+              {
+                name: table,
+                kind: 'table',
+                rowCount: 10,
+                columns: columns.map((name) => ({
+                  name,
+                  type: 'text',
+                  nullable: false,
+                  isPrimaryKey: false,
+                })),
+              },
+            ],
+            foreignKeys: foreignKey
+              ? [
+                  {
+                    constraintName: `${table}_fk`,
+                    fromTable: table,
+                    fromColumn: 'product_id',
+                    toTable: 'products',
+                    toColumn: 'id',
+                  },
+                ]
+              : [],
+          },
+        );
+
+      it.each(['path', 'file_path'])(
+        'keeps a saved photo relation whose column is %s',
+        async (column) => {
+          const saved: RelationConfig = {
+            table: 'product_images',
+            foreignKey: 'product_id',
+            referenceKey: 'id',
+            fields: { url: column },
+            imageUrlField: 'url',
+          };
+          const { relations } = await savedRelationRerun(
+            'product_images',
+            ['product_id', column, 'url_thumb'],
+            saved,
+          );
+          expect(relations?.saved).toMatchObject({ fields: { url: column }, imageUrlField: 'url' });
+          expect(relations?.saved?.fields).toEqual({ url: column });
+          expect(relations?.saved).not.toHaveProperty('publishAs');
+        },
+      );
+
+      it('keeps a saved flatten alias that points at another column', async () => {
+        const { relations } = await savedRelationRerun(
+          'product_features',
+          ['product_id', 'name', 'description'],
+          {
+            table: 'product_features',
+            foreignKey: 'product_id',
+            referenceKey: 'id',
+            fields: { text: 'description' },
+            flatten: 'text',
+            publishAs: 'features',
+          },
+        );
+        expect(relations?.saved?.fields).toEqual({ text: 'description' });
+        expect(relations?.saved).toMatchObject({ flatten: 'text', publishAs: 'features' });
+      });
+
+      it('keeps a saved relation with no image or flatten field as it was', async () => {
+        const saved: RelationConfig = {
+          table: 'product_documents',
+          foreignKey: 'product_id',
+          referenceKey: 'id',
+          fields: { label: 'title', link: 'url' },
+          publishAs: 'documents',
+        };
+        const { relations } = await savedRelationRerun(
+          'product_documents',
+          ['product_id', 'title', 'url'],
+          saved,
+        );
+        expect(relations?.saved).toMatchObject({ publishAs: 'documents' });
+        expect(relations?.saved?.fields).toEqual(saved.fields);
+        expect(relations?.saved).not.toHaveProperty('imageUrlField');
+      });
+
+      it('does not write a relation with no columns', async () => {
+        const { relations, logs } = await savedRelationRerun(
+          'product_images',
+          ['product_id', 'path'],
+          {
+            table: 'product_images',
+            foreignKey: 'product_id',
+            referenceKey: 'id',
+            fields: {},
+            publishAs: 'product_images',
+          },
+        );
+        expect(relations ?? {}).not.toHaveProperty('saved');
+        expect(logs.join('\n')).toContain('no columns selected from product_images');
       });
 
       it('keeps searchable false on a compatible flattened relation when accepting defaults', async () => {
@@ -10100,4 +10254,148 @@ describe('runWizard', () => {
       );
     });
   });
+});
+
+describe('runWizard attribute and filter columns (#44052)', () => {
+  type Choice = { value: string; checked?: boolean };
+  const checked = (choices: Choice[]) => choices.filter((c) => c.checked).map((c) => c.value);
+  const column = (name: string, type = 'text') => ({
+    name,
+    type,
+    nullable: true,
+    isPrimaryKey: name === 'id',
+  });
+
+  async function runCars(
+    extraColumns: IntrospectedColumn[],
+    tick: (choices: Choice[]) => string[] = checked,
+  ) {
+    const db = Object.assign(vi.fn(), {
+      destroy: vi.fn().mockResolvedValue(undefined),
+      withSchema: vi.fn(() => ({
+        table: vi.fn(() => ({ first: vi.fn().mockResolvedValue(null) })),
+      })),
+    });
+    vi.clearAllMocks();
+    promptMocks.select.mockImplementation(({ message }: { message: string }) => {
+      if (message.startsWith('Database type')) return Promise.resolve('postgres');
+      if (message.startsWith('Which table contains')) return Promise.resolve('cars');
+      if (message.startsWith('Which column is the unique listing id')) return Promise.resolve('id');
+      if (message.startsWith('Which reverse proxy')) return Promise.resolve('bundled');
+      const fieldMatch = /^Which column contains the (\w+)\?$/.exec(message);
+      if (fieldMatch && ['title', 'price', 'currency'].includes(fieldMatch[1]!)) {
+        return Promise.resolve(fieldMatch[1]);
+      }
+      return Promise.resolve('\0unmapped');
+    });
+    promptMocks.input.mockImplementation(({ message }: { message: string }) => {
+      if (message.startsWith('PostgreSQL schema')) return Promise.resolve('public');
+      return Promise.resolve(message.startsWith('Port') ? '5432' : 'connector.merchant.example');
+    });
+    promptMocks.password.mockResolvedValue('p@ss#word');
+    promptMocks.confirm.mockImplementation(({ message }: { message: string }) =>
+      Promise.resolve(!message.startsWith('Does this database require TLS')),
+    );
+    promptMocks.checkbox.mockImplementation(
+      ({ message, choices }: { message: string; choices: Choice[] }) =>
+        Promise.resolve(message.startsWith('Select additional') ? tick(choices) : checked(choices)),
+    );
+    vi.mocked(introspectDatabase).mockResolvedValueOnce({
+      db: db as never,
+      result: {
+        tables: [
+          {
+            name: 'cars',
+            kind: 'table',
+            rowCount: 2,
+            columns: [
+              ...['id', 'title', 'price', 'currency'].map((name) => column(name)),
+              ...extraColumns,
+            ],
+          },
+        ],
+        foreignKeys: [],
+      },
+      retriedWithTls: false,
+    });
+    await runWizard();
+    return loadExistingSetupConfig('connector.config.yml', '.env').resources.inventory;
+  }
+
+  async function inTempDirectory(run: () => Promise<void>) {
+    const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
+    const previousDirectory = process.cwd();
+    try {
+      process.chdir(directory);
+      await run();
+    } finally {
+      process.chdir(previousDirectory);
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
+
+  it('publishes fuel_type, not an earlier numeric fuel_economy, as fuelType', () =>
+    inTempDirectory(async () => {
+      const inventory = await runCars([column('fuel_economy', 'numeric'), column('fuel_type')]);
+
+      expect(inventory.attributes).toEqual({ fuelType: '"fuel_type"' });
+      expect(inventory.filterableColumns?.['fuelType']).toEqual({
+        column: '"fuel_type"',
+        type: 'string',
+      });
+      expect(inventory.filterableColumns).not.toHaveProperty('minFuelType');
+    }));
+
+  it('reads make from the same column in the listing and the filter when brand comes first', () =>
+    inTempDirectory(async () => {
+      const inventory = await runCars([column('brand'), column('make')], (choices) =>
+        choices.map((choice) => choice.value),
+      );
+
+      expect(inventory.attributes).toEqual({ brand: '"brand"', make: '"make"' });
+      expect(inventory.filterableColumns?.['make']?.column).toBe('"make"');
+      expect(inventory.filterableColumns?.['brand']?.column).toBe('"brand"');
+    }));
+
+  it('keeps each filter on its attribute column when two ticked columns share a key', () =>
+    inTempDirectory(async () => {
+      const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      const inventory = await runCars(
+        [column('fuelType', 'integer'), column('fuel'), column('colour'), column('color')],
+        (choices) => choices.map((choice) => choice.value),
+      );
+
+      // The later `fuel` keeps its own name.
+      expect(inventory.attributes).toEqual({
+        fuelType: '"fuelType"',
+        fuel: '"fuel"',
+        color: '"color"',
+        colour: '"colour"',
+      });
+      for (const [key, attribute] of Object.entries(inventory.attributes ?? {})) {
+        const filter = inventory.filterableColumns?.[key];
+        if (filter) expect(filter.column).toBe(attribute);
+      }
+      expect(inventory.filterableColumns?.['fuel']?.column).toBe('"fuel"');
+      expect(inventory.filterableColumns).not.toHaveProperty('fuelType');
+      consoleLog.mockRestore();
+    }));
+
+  it('turns on the fuelType filter when a rerun moves the attribute to fuel_type', () =>
+    inTempDirectory(async () => {
+      const columns = [column('fuel_economy', 'numeric'), column('fuel_type')];
+      await runCars(columns);
+      // What setup wrote before the fix.
+      const saved = yaml.load(readFileSync('connector.config.yml', 'utf8')) as {
+        resources: { inventory: InventoryResourceConfig };
+      };
+      saved.resources.inventory.attributes = { fuelType: '"fuel_economy"' };
+      delete saved.resources.inventory.filterableColumns?.['fuelType'];
+      writeFileSync('connector.config.yml', yaml.dump(saved));
+
+      const inventory = await runCars(columns);
+
+      expect(inventory.attributes).toEqual({ fuelType: '"fuel_type"' });
+      expect(inventory.filterableColumns?.['fuelType']?.column).toBe('"fuel_type"');
+    }));
 });

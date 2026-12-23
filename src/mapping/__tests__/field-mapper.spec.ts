@@ -209,6 +209,53 @@ describe('mapRowToInventoryItem', () => {
     },
   );
 
+  it.each([
+    ['2026-01-15T18:08:24+03', '2026-01-15T18:08:24+03:00', '2026-01-15T15:08:24.000Z'],
+    [
+      '2026-01-15T18:08:24.123456+03',
+      '2026-01-15T18:08:24.123456+03:00',
+      '2026-01-15T15:08:24.123Z',
+    ],
+    ['2026-01-15T18:08-05', '2026-01-15T18:08-05:00', '2026-01-15T23:08:00.000Z'],
+    ['2026-01-15 18:08:24+03', '2026-01-15 18:08:24+03:00', '2026-01-15T15:08:24.000Z'],
+    [' 2026-01-15T18:08:24+03  ', '2026-01-15T18:08:24+03:00', '2026-01-15T15:08:24.000Z'],
+    ['2026-01-15T10:00:00Z   ', '2026-01-15T10:00:00Z', '2026-01-15T10:00:00.000Z'],
+  ])('publishes text updatedAt %j as a readable instant (#44054)', (updatedAt, expected, utc) => {
+    const item = mapRowToInventoryItem(
+      { id: '1', title: 'Test', price: 100, updatedAt },
+      baseConfig,
+      new Map(),
+    );
+    expect(item.updatedAt).toBe(expected);
+    expect(new Date(item.updatedAt!).toISOString()).toBe(utc);
+    expect(() => validateInventoryItemWireContract(item)).not.toThrow();
+  });
+
+  it.each(['2026-01-15', '2026-01-15 18:08:24', '2026-01-15T18:08:24+0300'])(
+    'publishes already-readable text updatedAt %j unchanged (#44054)',
+    (updatedAt) => {
+      const item = mapRowToInventoryItem(
+        { id: '1', title: 'Test', price: 100, updatedAt },
+        baseConfig,
+        new Map(),
+      );
+      expect(item.updatedAt).toBe(updatedAt);
+    },
+  );
+
+  it.each(['2026-13-45T10:00:00+03', '2026-02-30T10:00:00+03', '2026-01-15T10:00:00+15'])(
+    'keeps impossible updatedAt %j subject to wire validation (#44054)',
+    (updatedAt) => {
+      const item = mapRowToInventoryItem(
+        { id: '1', title: 'Test', price: 100, updatedAt },
+        baseConfig,
+        new Map(),
+      );
+      expect(item.updatedAt).toBe(updatedAt);
+      expect(() => validateInventoryItemWireContract(item)).toThrow('Invalid updatedAt date');
+    },
+  );
+
   it.each(['25/12/2026', '03/10/2026', '25.12.2026', 'not-a-date', '31/12/2026 10:00'])(
     'publishes updatedAt null for unreadable text date %j instead of withholding the listing (#36440)',
     (updatedAt) => {

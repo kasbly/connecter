@@ -78,15 +78,44 @@ const FIELD_PATTERNS: {
 // Ordering `year` first costs `model` nothing: `year`'s patterns never match
 // a plain `model` column, so that column is still free for `model` to claim
 // right after.
-const ATTRIBUTE_PATTERNS: { target: string; patterns: RegExp[] }[] = [
-  { target: 'make', patterns: [/make/i, /brand/i, /manufacturer/i] },
+const ATTRIBUTE_PATTERNS: {
+  target: string;
+  patterns: RegExp[];
+  // Loose names, tried only when no column matched an earlier stage, so
+  // `fuel_type` beats `fuel_economy` and `make` beats `brand` regardless of
+  // column order (#44052).
+  fallbackStages?: RegExp[][];
+  // The target names a category, so a numeric column is never one.
+  nonNumeric?: boolean;
+}[] = [
+  {
+    target: 'make',
+    patterns: [/^make$/i],
+    fallbackStages: [
+      [/^brand$/i, /^manufacturer$/i],
+      [/make/i, /brand/i, /manufacturer/i],
+    ],
+  },
   { target: 'year', patterns: [/^year$/i, /^model_?year$/i, /^production_?year$/i] },
-  { target: 'model', patterns: [/model/i] },
-  { target: 'color', patterns: [/^color$/i, /^colour$/i] },
+  { target: 'model', patterns: [/^model$/i], fallbackStages: [[/model/i]] },
+  { target: 'color', patterns: [/^color$/i], fallbackStages: [[/^colour$/i]] },
   // search_inventory reads attributes.kilometers (mileage is a fallback alias).
-  { target: 'kilometers', patterns: [/^mileage$/i, /^kilometers$/i, /^km$/i, /^odometer$/i] },
-  { target: 'fuelType', patterns: [/fuel/i] },
-  { target: 'transmission', patterns: [/transmission/i, /gearbox/i] },
+  {
+    target: 'kilometers',
+    patterns: [/^kilometers$/i],
+    fallbackStages: [[/^mileage$/i, /^km$/i, /^odometer$/i]],
+  },
+  {
+    target: 'fuelType',
+    patterns: [/^fuel_?type$/i],
+    fallbackStages: [[/^fuel$/i], [/fuel/i]],
+    nonNumeric: true,
+  },
+  {
+    target: 'transmission',
+    patterns: [/^transmission(_?type)?$/i, /^gearbox$/i],
+    fallbackStages: [[/transmission/i, /gearbox/i]],
+  },
   // A bare `power` is ambiguous: an appliance's `powerWatts` / `power_volts` /
   // `powerAmps` / `powerBtu` column is an electrical rating, not engine output.
   // Claiming it renamed the attribute to `enginePower`, so the dashboard's
@@ -95,9 +124,14 @@ const ATTRIBUTE_PATTERNS: { target: string; patterns: RegExp[] }[] = [
   // `hp`) still map; the generic `power` match skips clearly electrical units.
   {
     target: 'enginePower',
-    patterns: [/engine/i, /^(?!.*(?:watt|volt|btu|ampere|amps?(?![a-z]))).*power/i, /hp$/i],
+    patterns: [/^engine_?power$/i, /^horse_?power$/i, /^hp$/i],
+    fallbackStages: [[/engine/i, /^(?!.*(?:watt|volt|btu|ampere|amps?(?![a-z]))).*power/i, /hp$/i]],
   },
-  { target: 'drivetrain', patterns: [/drivetrain/i, /drive_?type/i, /^4wd$/i, /^awd$/i] },
+  {
+    target: 'drivetrain',
+    patterns: [/^drivetrain$/i, /^drive_?type$/i],
+    fallbackStages: [[/drivetrain/i, /drive_?type/i, /^4wd$/i, /^awd$/i]],
+  },
   // A per-row customer-facing listing page. Written to `attributes.url`
   // (see wizard.ts's `suggestedAttributes` lookup), which
   // `resolvePublicListingUrl` already reads — without this, every default AI
@@ -134,6 +168,51 @@ const ATTRIBUTE_PATTERNS: { target: string; patterns: RegExp[] }[] = [
 export function isListingUrlColumn(columnName: string): boolean {
   const urlPatterns = ATTRIBUTE_PATTERNS.find((entry) => entry.target === 'url')!.patterns;
   return urlPatterns.some((pattern) => pattern.test(columnName));
+}
+
+/**
+ * The `attributes` key each selected column is published under: its suggested
+ * target, `url` for a listing-URL name, otherwise the column name. Two columns
+ * can resolve to one key (`fuel` and a numeric `fuelType`, `permalink` and
+ * `url`), and the later one must not silently replace the earlier (#44052): it
+ * keeps its own name, or is skipped with a note when that name is taken too.
+ */
+export function assignAttributeKeys(input: {
+  selectedColumns: string[];
+  suggestedAttributes: ReadonlyMap<string, string>;
+  listingUrlColumn: string | undefined;
+}): { keyByColumn: Map<string, string>; notes: string[] } {
+  const { selectedColumns, suggestedAttributes, listingUrlColumn } = input;
+  const keyByColumn = new Map<string, string>();
+  const notes: string[] = [];
+  // The merchant already picked the listing page, so `attributes.url` is
+  // reserved for it over a prechecked supplier/other URL column (#39098).
+  const usedKeys = new Set<string>(listingUrlColumn ? ['url'] : []);
+  for (const columnName of selectedColumns) {
+    // suggestedAttributes only has one entry per target: suggestFieldMappings
+    // stops at the first matching column, so a second URL-shaped column
+    // manually checked (e.g. `permalink` alongside an already-suggested `url`)
+    // has no entry there and would otherwise publish under its own raw column
+    // name instead of the canonical `attributes.url` key that
+    // `resolvePublicListingUrl` reads (#28246).
+    let key =
+      suggestedAttributes.get(columnName) ?? (isListingUrlColumn(columnName) ? 'url' : columnName);
+    if (usedKeys.has(key)) {
+      if (usedKeys.has(columnName)) {
+        notes.push(
+          `Note: column "${columnName}" was not published as an attribute because ` +
+            (columnName === 'url' && listingUrlColumn
+              ? `attributes.url is reserved for the listing page you selected ("${listingUrlColumn}").`
+              : `attributes.${columnName} already reads another column.`),
+        );
+        continue;
+      }
+      key = columnName;
+    }
+    usedKeys.add(key);
+    keyByColumn.set(columnName, key);
+  }
+  return { keyByColumn, notes };
 }
 
 // Columns to suggest as published filter
@@ -218,30 +297,33 @@ export function suggestFieldMappings(columns: IntrospectedColumn[]): FieldSugges
   }
 
   // Second pass: match attributes
-  for (const { target, patterns } of ATTRIBUTE_PATTERNS) {
+  for (const { target, patterns, fallbackStages, nonNumeric } of ATTRIBUTE_PATTERNS) {
     let matchedTarget = false;
-    for (const col of columns) {
-      if (matchedTarget) break;
-      if (usedColumns.has(col.name)) continue;
-      if (col.isPrimaryKey) continue;
-      // Skip foreign keys (end with Id/id)
-      if (/Id$/.test(col.name) || /_id$/.test(col.name)) continue;
-      // Skip timestamps
-      if (/At$/.test(col.name) || /_at$/.test(col.name)) continue;
-      // A date is never a make/model/engine: claiming one would preselect it.
-      if (isTemporalColumn(col)) continue;
+    for (const stage of [patterns, ...(fallbackStages ?? [])]) {
+      for (const col of columns) {
+        if (matchedTarget) break;
+        if (usedColumns.has(col.name)) continue;
+        if (col.isPrimaryKey) continue;
+        // Skip foreign keys (end with Id/id)
+        if (/Id$/.test(col.name) || /_id$/.test(col.name)) continue;
+        // Skip timestamps
+        if (/At$/.test(col.name) || /_at$/.test(col.name)) continue;
+        // A date is never a make/model/engine: claiming one would preselect it.
+        if (isTemporalColumn(col)) continue;
+        if (nonNumeric && NUMERIC_TYPES.has(col.type.trim().toLowerCase())) continue;
 
-      for (const pattern of patterns) {
-        if (pattern.test(col.name)) {
-          suggestions.push({
-            columnName: col.name,
-            suggestedMapping: target,
-            confidence: 'medium',
-            mappingType: 'attribute',
-          });
-          usedColumns.add(col.name);
-          matchedTarget = true;
-          break;
+        for (const pattern of stage) {
+          if (pattern.test(col.name)) {
+            suggestions.push({
+              columnName: col.name,
+              suggestedMapping: target,
+              confidence: 'medium',
+              mappingType: 'attribute',
+            });
+            usedColumns.add(col.name);
+            matchedTarget = true;
+            break;
+          }
         }
       }
     }
@@ -566,12 +648,17 @@ export function getSearchableColumnDefault(
   return IDENTIFIER_SEARCHABLE_PATTERNS.some((p) => p.test(columnName));
 }
 
+// String literals and comments are matched first so words inside them are not
+// taken for column names.
+const FILTER_TOKEN = /'(?:[^']|'')*'|--.*|\/\*[\s\S]*?\*\/|"(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_$]*/g;
+
 /**
- * Default for the "only expose in-stock items" confirm. Yes when the existing
- * `baseFilter` already has the stock predicate, or has no predicate on the stock column
- * at all (a file written before the wizard detected it). No only when the operator
- * filtered that column some other way. `quotedColumn` is the column as written in the
- * config.
+ * Default for the "only expose in-stock items" confirm. Yes when the stock
+ * predicate is a top-level `AND` clause of the existing `baseFilter`, or the filter
+ * never names the stock column (a file written before the wizard detected it). No
+ * when the column is used any other way, such as inside an `OR`, where adding the
+ * predicate would hide rows the saved filter keeps. `quotedColumn` is the column as
+ * written in the config.
  */
 export function getInStockFilterDefault(
   existingBaseFilter: string | undefined,
@@ -579,8 +666,12 @@ export function getInStockFilterDefault(
   stockFilterExpression: string,
 ): boolean {
   if (existingBaseFilter === undefined) return true;
-  if (existingBaseFilter.includes(stockFilterExpression)) return true;
-  return !existingBaseFilter.includes(quotedColumn);
+  const stockKey = normalizeFilterClause(stockFilterExpression);
+  const clauses = splitTopLevelAndClauses(existingBaseFilter) ?? [];
+  if (clauses.some((clause) => normalizeFilterClause(clause) === stockKey)) return true;
+  return !(existingBaseFilter.match(FILTER_TOKEN) ?? []).some((token) =>
+    postgresIdentifiersEquivalent(token, quotedColumn),
+  );
 }
 
 const FILTER_WORD = /[A-Za-z0-9_$]/;

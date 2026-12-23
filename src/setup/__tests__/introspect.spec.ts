@@ -567,6 +567,11 @@ describe('introspectDatabase', () => {
       expect.stringContaining('pg_catalog.format_type(a.atttypid, a.atttypmod)'),
       ['inventory', 'catalog'],
     );
+    // `format_type` names arrays `text[]`, but the array checks in suggest.ts
+    // expect `ARRAY`, as `information_schema` reports it for tables (#44053).
+    expect(db.raw.mock.calls[2]![0]).toContain(
+      "WHEN t.typtype = 'b' AND t.typelem <> 0 AND t.typlen = -1 THEN 'ARRAY'",
+    );
     expect(db.raw).toHaveBeenNthCalledWith(4, expect.stringContaining('FROM pg_index i'), [
       'inventory',
       'catalog',

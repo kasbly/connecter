@@ -21,6 +21,9 @@ const ISO_OFFSET = '(Z|[+-](0[0-9]|1[0-4])(:{0,1}[0-5][0-9]){0,1})';
 
 const ISO_WITH_OFFSET_PATTERN = `^${ISO_DATE}${ISO_TIME}${ISO_OFFSET}$`;
 const ISO_WITHOUT_OFFSET_PATTERN = `^${ISO_DATE}(${ISO_TIME}){0,1}$`;
+const ISO_TEXT = new RegExp(`${ISO_WITH_OFFSET_PATTERN}|${ISO_WITHOUT_OFFSET_PATTERN}`);
+/** A time followed by an offset of whole hours, such as `18:08:24+03`. */
+const HOURS_ONLY_OFFSET = /:[0-9]{2}([.][0-9]+)?[+-][0-9]{2}$/;
 
 /** Column types stored as characters; native date/time types keep their own order. */
 const TEXT_TYPES_SQL = "('text'::regtype, 'character varying'::regtype, 'bpchar'::regtype)";
@@ -44,4 +47,17 @@ export function isoTextInstantExpression(column: string): string {
     `CASE WHEN ${textValue} ~ '${ISO_WITH_OFFSET_PATTERN}' THEN ${textValue}::timestamptz ` +
     `WHEN ${textValue} ~ '${ISO_WITHOUT_OFFSET_PATTERN}' THEN (${textValue}::timestamp AT TIME ZONE 'UTC') END END`
   );
+}
+
+/**
+ * The spelling to publish for a text value the SQL above reads. `Date.parse`
+ * rejects some of them after a `T`: an offset without minutes (`+03`, as
+ * `to_char` writes `OF`) and surrounding spaces (#44054). Other text is
+ * returned unchanged.
+ */
+export function toPublishedInstantText(value: string): string {
+  // Spaces only, like the one-argument `btrim` above.
+  const text = value.replace(/^ +| +$/g, '');
+  if (!ISO_TEXT.test(text)) return value;
+  return HOURS_ONLY_OFFSET.test(text) ? `${text}:00` : text;
 }

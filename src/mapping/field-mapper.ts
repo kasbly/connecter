@@ -6,6 +6,7 @@ import {
   type StatusValuesConfig,
   type UnknownStatusPolicy,
 } from '../config/config.types.js';
+import { toPublishedInstantText } from './instant-text.js';
 import { z } from 'zod';
 
 export interface ConnectorInventoryItem {
@@ -603,7 +604,7 @@ export function mapRowToInventoryItem(
         updatedAt =
           typeof rawDate === 'string' && isUnreadableUpdatedAtText(rawDate)
             ? null
-            : String(rawDate);
+            : toPublishedInstantText(String(rawDate));
       }
     }
   }
