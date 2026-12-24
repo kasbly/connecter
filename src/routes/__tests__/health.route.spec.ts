@@ -1162,10 +1162,31 @@ describe('health route', () => {
     expect(warning).toContain('absolute http(s) URLs');
     expect(warning).toContain('If the values are relative paths or bare filenames');
     expect(warning).toContain('A prefix cannot help numeric ids or objects');
-    expect(warning).toContain('set resources.inventory.imageUrlPrefix to the public site origin');
+    expect(warning).toContain('set resources.inventory.imageUrlPrefix to the public address');
     expect(warning).toContain('rerun `npm run setup`');
     expect(warning).not.toContain('Store absolute https URLs');
     expect(formatUnservableImageWarning([])).toBeNull();
+  });
+
+  it('returns a sample photo address, preferring one joined to the configured base (#44261)', async () => {
+    const dbAdapter = createHealthAdapter(true);
+    vi.mocked(dbAdapter.query).mockResolvedValueOnce({
+      rows: [
+        { id: '1', title: 'Test', price: 100, image: 'https://other.example/a.jpg' },
+        { id: '2', title: 'Test', price: 100, image: 'products/pegasus.jpg' },
+      ],
+      total: 2,
+    });
+
+    await expect(
+      probeInventoryResource(dbAdapter, {
+        ...inventoryResource,
+        fields: { ...inventoryResource.fields, images: 'image' },
+        imageUrlPrefix: 'https://shop.example.com/media/',
+      }),
+    ).resolves.toMatchObject({
+      sampleImageUrl: 'https://shop.example.com/media/products/pegasus.jpg',
+    });
   });
 
   it('reports relative listing URLs without an origin and clears the advisory once configured', async () => {

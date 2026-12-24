@@ -30,6 +30,37 @@ npm run setup
 
 The wizard connects to your database, introspects tables/columns/foreign keys, and auto-generates `connector.config.yml` + `.env` with sensible defaults. It also asks which reverse proxy will front the connector. Choosing the bundled Caddy proxy also asks for a public DNS name, writes `CONNECTOR_DOMAIN` and `server.trustedProxies`, and ends by recommending `docker compose up -d` (or `docker compose restart connector` after a rerun). It keeps the host-side `DB_HOST` for setup and validation, while Docker uses `CONNECTOR_CONTAINER_DB_HOST` when a loopback database must be reached from the container. Choosing your own proxy or none skips the public-DNS-name prompt entirely and instead recommends `npm run build && npm start` — the bundled Caddy service must not be started in either case, since its traffic would arrive from Caddy's fixed internal address rather than from the internet or your own proxy. Choosing "None" also writes `CONNECTOR_BIND=0.0.0.0` so that if you run the Docker deployment instead, its published port is actually reachable from the network. With Docker, start only the connector with `docker compose up -d connector`: that leaves the bundled Caddy service stopped, with no edit to `docker-compose.yml`.
 
+#### Lookup tables (brand, category)
+
+When your listing table only holds a key into another table (`products.brand_id` →
+`brands.id`), setup finds that single-column foreign key and asks, for example,
+"Use categories.name as the category?" and "Publish brands.name as make?". An accepted
+lookup is published as one value under that name, searched by `search`, and filterable
+with `filter.category` / `filter.make`. A listing whose key is NULL or matches no row is
+served without the value. Tables such as suppliers or users are offered too, but default
+to No. Setup names the `*_id` columns it leaves out, and a rerun keeps your answers.
+
+Setup needs a foreign key and a text column called `name`, `title` or `label` (or one
+named after the table, such as `brand_name`). Without them, create a view that joins the
+name onto the listing rows and select the view as the inventory table, or add the lookup
+to `connector.config.yml` by hand:
+
+```yaml
+relations:
+  brands:
+    table: 'brands'
+    foreignKey: '"id"' # key column on the lookup table
+    referenceKey: '"brand_id"' # listing column holding that key
+    fields: { make: '"name"' }
+    flatten: 'make'
+    publishAs: 'make' # `category` fills the listing's category
+    lookup: true
+```
+
+A hand-written lookup is filterable as `filter.<publishAs>`; an entry of the same name
+under `filterableColumns` takes precedence. A setup rerun removes such an entry when the
+lookup's own question is accepted, so the filter reads the value the lookup publishes.
+
 ### 2. Manual Setup
 
 ```bash
@@ -304,14 +335,24 @@ resources:
       # Optional: one URL, a PostgreSQL text[] value, or a JSON array of URL strings.
       # Row images come first, followed by images from relations below.
       # Values may be absolute http(s) URLs, site-relative paths, or bare
-      # filenames. During `npm run setup`, enter your public site origin when
-      # prompted to resolve relative values. `/diagnostics` reports any values
+      # filenames. During `npm run setup`, enter the public photo base address
+      # when prompted to resolve relative values. `/diagnostics` reports any values
       # that still cannot be served under `unservableImageIds`.
       images: 'image_urls'
 
-    # Optional public origin used for site-relative and bare image paths.
-    # `npm run setup` writes this after its Image URL origin prompt.
-    imageUrlPrefix: 'https://shop.example.com'
+    # Unit of the price column: 'minor' when it stores cents, halalas or fils,
+    # 'whole' when it stores whole currency. Omitted: published as it is.
+    # priceUnit: minor
+
+    # Optional public address that relative image paths are appended to. It may
+    # include a folder (Django `/media/`, Laravel `/storage/`) or be another
+    # host, such as a CDN. A leading `/` in a stored path stays under the folder:
+    # `products/a.jpg` and `/products/a.jpg` both become `/media/products/a.jpg`.
+    imageUrlPrefix: 'https://shop.example.com/media/'
+
+    # Optional public origin (no path) for relative listing links. Omit to use
+    # the origin of imageUrlPrefix; set it when photos live on another host.
+    # listingUrlOrigin: 'https://shop.example.com'
 
     # Source-system values for Kasbly's accepted status tokens.
     # Omit the whole block to accept ACTIVE, DRAFT, RESERVED, SOLD, and EXPIRED
@@ -390,6 +431,31 @@ temporarily while a valid CA bundle is configured.
 | `year`       | Lowercase column      | `SELECT year ...`             |
 | `'"makeEn"'` | Case-sensitive column | `SELECT "makeEn" ...`         |
 | `"'KRW'"`    | Literal string value  | Returns `"KRW"` for every row |
+
+### Prices Stored in Cents or Halalas
+
+Some schemas store money in the currency's smallest unit, for example `price_cents = 49900`
+for 499 SAR. When the price column you choose is named like that (`price_cents`, `amount_minor`,
+`price_halalas`), `npm run setup` asks which of the two it holds. For any other column name, add
+the setting to the config by hand:
+
+```yaml
+resources:
+  inventory:
+    fields:
+      price: 'price'
+    priceUnit: minor # or 'whole'
+```
+
+With `priceUnit: minor` the published price, every filter on the price column (`minPrice`,
+`maxPrice`) and sorting by price all use whole currency. The divisor follows each listing's
+currency code: 1000 for `BHD`, `IQD`, `JOD`, `KWD`, `LYD`, `OMR` and `TND`; 1 for currencies
+without a smaller unit such as `JPY` and `KRW`; 100 for every other value, including a code the
+connector does not recognize. So make sure the currency mapping holds ISO 4217 codes.
+
+With no `priceUnit`, or `whole`, the column's number is published unchanged. Do not also divide
+in a SQL view, or prices are divided twice. Before saving, setup prints one sample listing with
+its price and currency; check it against your shop.
 
 ### Inventory Status Mapping
 

@@ -20,7 +20,7 @@ import {
   statusValueCaseFoldSql,
 } from '../mapping/field-mapper.js';
 import { isoTextInstantExpression, isTextColumnExpression } from '../mapping/instant-text.js';
-import { safeNumericRangeExpression } from '../mapping/numeric-range.js';
+import { safeNumericRangeExpression, wholePriceExpression } from '../mapping/numeric-range.js';
 
 const parseTimestampInProcessTimeZone = pg.types.getTypeParser(
   pg.types.builtins.TIMESTAMP,
@@ -111,7 +111,15 @@ export function buildOrderByClause(sort: SortOptions): string {
   }
   const direction = sort.direction === 'asc' ? 'ASC' : 'DESC';
   // The column was validated above; the numeric wrapper only adds a fixed CASE.
-  const orderExpression = sort.numeric ? safeNumericRangeExpression(sort.column) : sort.column;
+  let orderExpression = sort.numeric ? safeNumericRangeExpression(sort.column) : sort.column;
+  const currency = sort.minorUnitCurrency;
+  if (currency !== undefined) {
+    // A quoted literal is only looked up, never interpolated.
+    if (!/^'.+'$/.test(currency.trim()) && !isSafeOrderByColumn(currency)) {
+      throw new Error(`Refusing to sort by unsafe column expression: ${JSON.stringify(currency)}`);
+    }
+    orderExpression = wholePriceExpression(sort.column, currency);
+  }
   let clause = `${escapeRawFragmentPlaceholders(orderExpression)} ${direction} NULLS LAST`;
   if (sort.isoTextInstant && !sort.numeric) {
     // Instant first (NULL unless the column is ISO text), native order second.

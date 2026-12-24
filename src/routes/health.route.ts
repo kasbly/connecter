@@ -13,10 +13,12 @@ import {
   getRelationConfigs,
   getRequiredColumns,
   mapRowToInventoryItem,
+  normalizeImageUrls,
   resolveColumnValue,
   resolveInventoryStatus,
   toStatusValueToken,
   validateInventoryItemWireContract,
+  type ConnectorInventoryItem,
 } from '../mapping/field-mapper.js';
 import {
   DEFAULT_PAGE_SIZE,
@@ -208,6 +210,13 @@ export interface InventoryResourceProbeResult {
   unreadableUpdatedAtIds: string[];
   /** Flattened relations served but left out of search (join types incomparable). */
   unsearchableRelations: string[];
+  /** One resolved photo address from the sampled rows, for setup to show. */
+  sampleImageUrl?: string;
+  /**
+   * The first sampled listing that passes the wire contract, as customers would
+   * see it. Setup prints it; health responses never include it.
+   */
+  sampleListing?: ConnectorInventoryItem;
 }
 
 export type ResourceHealthCheck = () => Promise<ResourceHealth>;
@@ -469,8 +478,12 @@ export async function probeInventoryResource(
   // advisory instead of taking the whole resource offline (#24913).
   let wireContractViolationIds: string[] = [];
   const unservableImageIds: string[] = [];
+  // A photo joined to the configured base shows the merchant whether it is right,
+  // so it replaces an already-absolute sample.
+  let sampleImage: { url: string; joined: boolean } | undefined;
   const unservableListingUrlIds: string[] = [];
   const unreadableUpdatedAtIds: string[] = [];
+  let sampleListing: ConnectorInventoryItem | undefined;
   if (rows.length > 0) {
     const evaluateRows = (
       sampleRows: Record<string, unknown>[],
@@ -481,11 +494,9 @@ export async function probeInventoryResource(
         const externalId = String(resolveColumnValue(row, resourceConfig.idColumn) ?? '');
         const mappedImageValues = getMappedImageValues(row, resourceConfig, sampleRelationData);
         try {
-          validateInventoryItemWireContract(
-            mapRowToInventoryItem(row, resourceConfig, sampleRelationData),
-            mappedImageValues,
-            resourceConfig.imageUrlPrefix,
-          );
+          const item = mapRowToInventoryItem(row, resourceConfig, sampleRelationData);
+          validateInventoryItemWireContract(item, mappedImageValues, resourceConfig.imageUrlPrefix);
+          sampleListing ??= item;
         } catch (error) {
           pageViolations.push({ externalId, error: errorMessage(error) });
           continue;
@@ -499,6 +510,13 @@ export async function probeInventoryResource(
             .length > 0
         ) {
           unservableImageIds.push(externalId);
+        }
+        if (!sampleImage?.joined) {
+          const absolute = normalizeImageUrls(mappedImageValues);
+          const resolved = normalizeImageUrls(mappedImageValues, resourceConfig.imageUrlPrefix);
+          const joined = resolved.find((url) => !absolute.includes(url));
+          const url = joined ?? sampleImage?.url ?? resolved[0];
+          if (url) sampleImage = { url, joined: joined !== undefined };
         }
         if (getUnservableListingUrlValues(row, resourceConfig).length > 0) {
           unservableListingUrlIds.push(externalId);
@@ -558,6 +576,8 @@ export async function probeInventoryResource(
       unservableListingUrlIds,
       unreadableUpdatedAtIds,
       unsearchableRelations: getUnsearchableRelationNames(resourceConfig),
+      ...(sampleImage ? { sampleImageUrl: sampleImage.url } : {}),
+      ...(sampleListing ? { sampleListing } : {}),
     };
 
   const observedStatuses = await probeStatusValues(dbAdapter, resourceConfig, statusColumn, rows);
@@ -582,6 +602,8 @@ export async function probeInventoryResource(
     unservableListingUrlIds,
     unreadableUpdatedAtIds,
     unsearchableRelations: getUnsearchableRelationNames(resourceConfig),
+    ...(sampleImage ? { sampleImageUrl: sampleImage.url } : {}),
+    ...(sampleListing ? { sampleListing } : {}),
   };
 }
 
@@ -683,8 +705,8 @@ export function formatUnservableImageWarning(unservableImageIds: readonly string
   return (
     `Inventory sample rows have image values that cannot be resolved to absolute http(s) URLs: ${ids}. ` +
     'These listings are still sold but reach customers without those photos. ' +
-    'If the values are relative paths or bare filenames, set resources.inventory.imageUrlPrefix to the public site origin ' +
-    '(rerun `npm run setup`). ' +
+    'If the values are relative paths or bare filenames, set resources.inventory.imageUrlPrefix to the public address the photos ' +
+    'are served from, including any folder, such as https://shop.example.com/media/ (rerun `npm run setup`). ' +
     'A prefix cannot help numeric ids or objects without a src/url/href/path string: ' +
     'map a column of URL strings (or {"src": "..."} objects) to images instead.'
   );
@@ -718,7 +740,7 @@ export function formatUnservableListingUrlWarning(
   const ids = unservableListingUrlIds.map((id) => JSON.stringify(id)).join(', ');
   return (
     `Inventory sample rows have listing URLs that are not absolute http(s) URLs: ${ids}. ` +
-    'Those listings get no customer link. For a relative path, set resources.inventory.imageUrlPrefix ' +
+    'Those listings get no customer link. For a relative path, set resources.inventory.listingUrlOrigin ' +
     'to the public site origin. A `handle` is never joined to it, so map a permalink column instead ' +
     '(rerun `npm run setup`). Or set a listing URL template in Kasbly.'
   );

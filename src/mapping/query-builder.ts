@@ -1,4 +1,8 @@
-import type { InventoryResourceConfig, RelationOrderByConfig } from '../config/config.types.js';
+import type {
+  InventoryResourceConfig,
+  RelationConfig,
+  RelationOrderByConfig,
+} from '../config/config.types.js';
 import type { QueryCondition, PaginationOptions, SortOptions } from '../db/adapter.interface.js';
 import { isSafeOrderByColumn, RELATION_ROWS_PER_PARENT_LIMIT } from '../db/postgres.adapter.js';
 import {
@@ -6,7 +10,7 @@ import {
   getRequiredColumns,
   getStatusFilterPredicate,
 } from './field-mapper.js';
-import { safeNumericRangeExpression } from './numeric-range.js';
+import { safeNumericRangeExpression, wholePriceExpression } from './numeric-range.js';
 
 const MAX_PAGE_SIZE = 100;
 export const MAX_PAGE_OFFSET = 100_000;
@@ -103,6 +107,72 @@ export function getUnsearchableRelationNames(config: InventoryResourceConfig): s
 }
 
 /**
+ * `<value> FROM <relation> WHERE <join> ORDER BY <order>`, correlated with the
+ * listing row: the body of a flattened relation's scalar subqueries. Null when
+ * a configured column cannot be interpolated safely.
+ */
+function relationSubquery(
+  config: InventoryResourceConfig,
+  relation: RelationConfig,
+): string | null {
+  const flattenedColumn = relation.flatten ? relation.fields[relation.flatten] : undefined;
+  if (
+    !flattenedColumn ||
+    !isSafeColumnExpression(flattenedColumn) ||
+    !isSafeColumnExpression(relation.foreignKey) ||
+    !isSafeColumnExpression(relation.referenceKey)
+  ) {
+    return null;
+  }
+
+  const relationSchema = relation.schema ?? config.schema ?? 'public';
+  const inventorySchema = config.schema ?? 'public';
+  const relationTable = `${quoteIdentifier(relationSchema)}.${quoteIdentifier(relation.table)}`;
+  // A table-qualified filter (`"features".enabled`) is valid against the
+  // source table, but PostgreSQL cannot resolve that name after the child is
+  // aliased as `__kasbly_search_relation`. Apply the filter first, then alias.
+  // Project only the columns the outer query uses; `SELECT *` needs SELECT on
+  // every column of the table, which a column-grant role does not have.
+  const relationFrom = relation.filter
+    ? `(SELECT ${filteredRelationProjection(relation.foreignKey, flattenedColumn, relation.orderBy)} FROM ${relationTable} WHERE (${relation.filter}))`
+    : relationTable;
+
+  // Placeholder escaping happens once, in the adapter, for the whole expression.
+  const orderByClause = flattenedRelationSearchOrderBy(
+    relation.foreignKey,
+    flattenedColumn,
+    relation.orderBy,
+  );
+  return (
+    `${RELATION_SEARCH_ALIAS}.${flattenedColumn}::text AS value ` +
+    `FROM ${relationFrom} AS ${RELATION_SEARCH_ALIAS} ` +
+    `WHERE ${RELATION_SEARCH_ALIAS}.${relation.foreignKey} = ${quoteIdentifier(inventorySchema)}.${quoteIdentifier(config.table)}.${relation.referenceKey} ` +
+    `ORDER BY ${orderByClause}`
+  );
+}
+
+/**
+ * A `filter.<publishAs>` for each lookup relation, comparing the same value the
+ * listing publishes. A lookup the health probe found incomparable is left out.
+ */
+function getLookupFilterColumns(
+  config: InventoryResourceConfig,
+): NonNullable<InventoryResourceConfig['filterableColumns']> {
+  const filters: NonNullable<InventoryResourceConfig['filterableColumns']> = {};
+  const excludedNames = unsearchableRelations.get(config);
+  for (const [name, relation] of Object.entries(config.relations ?? {})) {
+    if (!relation.lookup || excludedNames?.has(name)) continue;
+    const subquery = relationSubquery(config, relation);
+    if (!subquery) continue;
+    filters[relation.publishAs ?? name] = {
+      column: `(SELECT ${subquery} LIMIT 1)`,
+      type: 'string',
+    };
+  }
+  return filters;
+}
+
+/**
  * The search subquery of every flattened relation that has not opted out with
  * `searchable: false`, keyed by relation name. By default only the relations
  * live search uses are returned; `excluded: true` returns those the probe left
@@ -120,42 +190,14 @@ export function getRelationSearchExpressions(
     if (!relation.flatten || relation.searchable === false) continue;
     if ((excludedNames?.has(name) ?? false) !== excluded) continue;
 
-    const flattenedColumn = relation.fields[relation.flatten];
-    if (
-      !flattenedColumn ||
-      !isSafeColumnExpression(flattenedColumn) ||
-      !isSafeColumnExpression(relation.foreignKey) ||
-      !isSafeColumnExpression(relation.referenceKey)
-    ) {
-      continue;
-    }
+    const subquery = relationSubquery(config, relation);
+    if (!subquery) continue;
 
-    const relationSchema = relation.schema ?? config.schema ?? 'public';
-    const inventorySchema = config.schema ?? 'public';
-    const relationTable = `${quoteIdentifier(relationSchema)}.${quoteIdentifier(relation.table)}`;
-    // A table-qualified filter (`"features".enabled`) is valid against the
-    // source table, but PostgreSQL cannot resolve that name after the child is
-    // aliased as `__kasbly_search_relation`. Apply the filter first, then alias.
-    // Project only the columns the outer query uses; `SELECT *` needs SELECT on
-    // every column of the table, which a column-grant role does not have.
-    const relationFrom = relation.filter
-      ? `(SELECT ${filteredRelationProjection(relation.foreignKey, flattenedColumn, relation.orderBy)} FROM ${relationTable} WHERE (${relation.filter}))`
-      : relationTable;
-
-    // Placeholder escaping happens once, in the adapter, for the whole expression.
-    const orderByClause = flattenedRelationSearchOrderBy(
-      relation.foreignKey,
-      flattenedColumn,
-      relation.orderBy,
-    );
     expressions.push({
       name,
       expression:
         `COALESCE((SELECT string_agg(${RELATION_SEARCH_ALIAS}_bounded.value, ' ') FROM (` +
-        `SELECT ${RELATION_SEARCH_ALIAS}.${flattenedColumn}::text AS value ` +
-        `FROM ${relationFrom} AS ${RELATION_SEARCH_ALIAS} ` +
-        `WHERE ${RELATION_SEARCH_ALIAS}.${relation.foreignKey} = ${quoteIdentifier(inventorySchema)}.${quoteIdentifier(config.table)}.${relation.referenceKey} ` +
-        `ORDER BY ${orderByClause} ` +
+        `SELECT ${subquery} ` +
         `LIMIT ${RELATION_ROWS_PER_PARENT_LIMIT}) AS ${RELATION_SEARCH_ALIAS}_bounded), '')`,
     });
   }
@@ -281,6 +323,19 @@ function sortsByEpochText(column: string, config: InventoryResourceConfig): bool
 }
 
 /**
+ * A test for "does this expression read the mapped price column, stored in the
+ * currency's smallest unit?". Always false unless `priceUnit` is `minor`.
+ */
+function minorUnitPriceMatcher(config: InventoryResourceConfig): (column: string) => boolean {
+  const priceColumn = config.fields['price']?.trim();
+  if (config.priceUnit !== 'minor' || !priceColumn || !isSafeColumnExpression(priceColumn)) {
+    return () => false;
+  }
+  const priceName = resolvedColumnName(priceColumn);
+  return (column) => resolvedColumnName(column.trim()) === priceName;
+}
+
+/**
  * The filterable columns a request is checked against.
  *
  * Kasbly always sends `filter.status=ACTIVE` on customer searches, so a mapped
@@ -296,7 +351,8 @@ function sortsByEpochText(column: string, config: InventoryResourceConfig): bool
 function getEffectiveFilterableColumns(
   config: InventoryResourceConfig,
 ): NonNullable<InventoryResourceConfig['filterableColumns']> {
-  const configured = config.filterableColumns ?? {};
+  // An explicit entry wins over the filter a lookup provides.
+  const configured = { ...getLookupFilterColumns(config), ...config.filterableColumns };
   const effective = { ...configured };
   const statusField = config.fields.status?.trim();
   if (!effective.status && statusField && !statusField.startsWith("'")) {
@@ -462,6 +518,8 @@ export function buildQuery(params: RawQueryParams, config: InventoryResourceConf
   // The mapped price may be a text column, which PostgreSQL orders lexicographically
   // ('100' before '9') ahead of the page limit; the response serves it as a number.
   const sortsByPrice = canonicalSortColumn !== undefined && requestedSortBy === 'price';
+  const isMinorUnitPrice = minorUnitPriceMatcher(config);
+  const sortsByMinorUnitPrice = isMinorUnitPrice(sortBy);
 
   // Search across searchable columns
   // Split search into individual terms — each term must match at least one searchable column (AND between terms, OR between columns per term)
@@ -524,6 +582,17 @@ export function buildQuery(params: RawQueryParams, config: InventoryResourceConf
     if (paramValue === undefined || paramValue === '') continue;
     // A literal status was answered above; it has no column to compare.
     if (filterKey === 'status' && fixedStatus && config.fields['status'] !== undefined) continue;
+
+    // The caller speaks whole currency, so every filter on a smallest-unit
+    // price column compares the converted number.
+    if (isMinorUnitPrice(filterConfig.column)) {
+      conditions.push({
+        column: wholePriceExpression(filterConfig.column, config.fields['currency']!),
+        operator: filterConfig.type === 'gte' ? '>=' : filterConfig.type === 'lte' ? '<=' : '=',
+        value: parseNumericFilter(paramValue, paramKey),
+      });
+      continue;
+    }
 
     switch (filterConfig.type) {
       case 'string':
@@ -597,7 +666,9 @@ export function buildQuery(params: RawQueryParams, config: InventoryResourceConf
       {
         column: sortBy,
         direction: sortDirection,
-        ...(sortsByPrice ? { numeric: true } : {}),
+        ...(sortsByPrice || sortsByMinorUnitPrice ? { numeric: true } : {}),
+        // Rows may mix currencies, so the order follows the converted amount.
+        ...(sortsByMinorUnitPrice ? { minorUnitCurrency: config.fields['currency']! } : {}),
         ...(sortsByIsoTextInstant(sortBy, config) ? { isoTextInstant: true } : {}),
         ...(sortsByEpochText(sortBy, config) ? { epochText: true } : {}),
       },

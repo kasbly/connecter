@@ -64,6 +64,10 @@ resources:
       # Row images come first, followed by images from relations below.
       images: 'image_urls'
 
+    # Set 'minor' when the price column stores cents, halalas or fils
+    # (49900 = 499 SAR). Prices and price filters are then in whole currency.
+    # priceUnit: minor
+
     # Map source-system availability terms to Kasbly's five status tokens.
     # Omit the whole block to accept ACTIVE, DRAFT, RESERVED, SOLD, and EXPIRED
     # (case-insensitive). Tokens you leave out of a block you do provide have no

@@ -781,6 +781,38 @@ describe('mapRowToInventoryItem', () => {
     expect(normalizeImageUrls('//untrusted.example/image.jpg', prefix)).toEqual([]);
   });
 
+  it.each(['https://shop.example.com/media', 'https://shop.example.com/media/'])(
+    'keeps the folder of the photo base %s without doubling or losing slashes (#44261)',
+    (prefix) => {
+      expect(normalizeImageUrls(['products/a.jpg', '/products/b.jpg'], prefix)).toEqual([
+        'https://shop.example.com/media/products/a.jpg',
+        'https://shop.example.com/media/products/b.jpg',
+      ]);
+    },
+  );
+
+  it('joins product links to an origin, separate from the photo base when set (#44261)', () => {
+    const config = {
+      ...baseConfig,
+      fields: { ...baseConfig.fields, images: 'image' },
+      attributes: { url: 'permalink' },
+      imageUrlPrefix: 'https://cdn.example.com/media/',
+    };
+    const row = { id: '1', title: 'Test', price: 100, image: 'a.jpg', permalink: '/p/1' };
+
+    const onCdn = mapRowToInventoryItem(
+      row,
+      { ...config, listingUrlOrigin: 'https://shop.example.com' },
+      new Map(),
+    );
+    expect(onCdn.images).toEqual(['https://cdn.example.com/media/a.jpg']);
+    expect(onCdn.attributes).toEqual({ url: 'https://shop.example.com/p/1' });
+    // Without a link origin, links take the photo base's origin but not its folder.
+    expect(mapRowToInventoryItem(row, config, new Map()).attributes).toEqual({
+      url: 'https://cdn.example.com/p/1',
+    });
+  });
+
   it('serves valid URLs when the mapped images column mixes URLs with numeric ids (#28747)', () => {
     const config = {
       ...baseConfig,
@@ -1033,6 +1065,59 @@ describe('mapRowToInventoryItem', () => {
       ).toEqual(features);
     },
   );
+});
+
+describe('lookup relations (#44260)', () => {
+  const lookup = (table: string, column: string, publishAs: string) => ({
+    table,
+    foreignKey: '"id"',
+    referenceKey: `"${column}"`,
+    fields: { [publishAs]: '"name"' },
+    flatten: publishAs,
+    publishAs,
+    lookup: true,
+  });
+  const config: InventoryResourceConfig = {
+    ...baseConfig,
+    fields: { title: 'title', price: 'price', currency: "'SAR'" },
+    relations: {
+      categories__category_id: lookup('categories', 'category_id', 'category'),
+      brands__brand_id: lookup('brands', 'brand_id', 'make'),
+    },
+  };
+  const relationData = new Map<string, Map<string, Record<string, unknown>[]>>([
+    ['categories__category_id', new Map([['1', [{ category: 'Bags' }]]])],
+    ['brands__brand_id', new Map([['2', [{ make: 'Nike' }]]])],
+  ]);
+
+  it('publishes one value under the canonical name', () => {
+    const item = mapRowToInventoryItem(
+      { id: 1, title: 'Tote', price: 5, category_id: 1, brand_id: 2 },
+      config,
+      relationData,
+    );
+
+    expect(item.category).toBe('Bags');
+    expect(item.attributes['make']).toBe('Nike');
+  });
+
+  it('serves a listing with a NULL or unmatched key without that value', () => {
+    const item = mapRowToInventoryItem(
+      { id: 1, title: 'Tote', price: 5, category_id: null, brand_id: 99 },
+      config,
+      relationData,
+    );
+
+    expect(item.category).toBe('');
+    expect(item.attributes).not.toHaveProperty('make');
+    expect(() => validateInventoryItemWireContract(item)).not.toThrow();
+  });
+
+  it('selects the listing key columns', () => {
+    expect(getRequiredColumns(config)).toEqual(
+      expect.arrayContaining(['"category_id"', '"brand_id"']),
+    );
+  });
 });
 
 describe('validateInventoryItemWireContract', () => {
@@ -1468,5 +1553,47 @@ describe('resolveColumnValue', () => {
   it('unescapes doubled quotes in a quoted column name', () => {
     expect(resolveColumnValue({ 'merchant"sku': 'A1' }, '"merchant""sku"')).toBe('A1');
     expect(resolveColumnValue({ makeEn: 'Kia' }, '"makeEn"')).toBe('Kia');
+  });
+});
+
+describe('priceUnit (#44262)', () => {
+  const publish = (price: unknown, currency: string, priceUnit?: 'whole' | 'minor') =>
+    mapRowToInventoryItem(
+      { id: '1', title: 'Pegasus 41', price_cents: price, currency },
+      {
+        table: 'products',
+        idColumn: 'id',
+        fields: { title: 'title', price: 'price_cents', currency: 'currency' },
+        ...(priceUnit ? { priceUnit } : {}),
+      },
+      new Map(),
+    ).price;
+
+  it.each([
+    ['SAR', 499],
+    ['USD', 499],
+    ['KWD', 49.9],
+    ['BHD', 49.9],
+    [' omr ', 49.9],
+    ['KRW', 49900],
+    ['JPY', 49900],
+    ['riyal', 499],
+  ])('converts 49900 smallest units in %s to %d', (currency, expected) => {
+    expect(publish(49900, currency, 'minor')).toBe(expected);
+  });
+
+  it('keeps the fraction and reads a bigint or text value', () => {
+    expect(publish('49999', 'SAR', 'minor')).toBe(499.99);
+  });
+
+  it('publishes the column as it is without an answer or for whole currency', () => {
+    expect(publish(49900, 'SAR')).toBe(49900);
+    expect(publish(49900, 'KWD')).toBe(49900);
+    expect(publish(49900, 'SAR', 'whole')).toBe(49900);
+  });
+
+  it('keeps an unpriced listing unpriced', () => {
+    expect(publish(null, 'SAR', 'minor')).toBeNaN();
+    expect(publish(' ', 'SAR', 'minor')).toBeNaN();
   });
 });

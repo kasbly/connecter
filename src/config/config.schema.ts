@@ -80,6 +80,27 @@ export function isPostgresIdentifier(name: string): boolean {
   return name.length > 0 && !name.includes('\0');
 }
 
+/** An absolute http(s) address that relative paths can be appended to. */
+export function isUrlBase(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      (url.protocol === 'http:' || url.protocol === 'https:') &&
+      url.username === '' &&
+      url.password === '' &&
+      url.search === '' &&
+      url.hash === ''
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** A URL base with no path. */
+export function isSiteOrigin(value: string): boolean {
+  return isUrlBase(value) && new URL(value).pathname === '/';
+}
+
 const postgresIdentifierSchema = z
   .string()
   .refine(isPostgresIdentifier, 'must be a nonempty PostgreSQL identifier without a NUL byte');
@@ -95,6 +116,7 @@ const relationSchema = z.object({
   flatten: z.string().optional(),
   searchable: z.boolean().optional(),
   publishAs: z.string().optional(),
+  lookup: z.boolean().optional(),
   orderBy: z
     .object({
       column: z.string().min(1),
@@ -113,21 +135,18 @@ const inventoryResourceSchema = z.object({
   imageUrlPrefix: z
     .string()
     .trim()
-    .refine((value) => {
-      try {
-        const url = new URL(value);
-        return (
-          (url.protocol === 'http:' || url.protocol === 'https:') &&
-          url.username === '' &&
-          url.password === '' &&
-          url.pathname === '/' &&
-          url.search === '' &&
-          url.hash === ''
-        );
-      } catch {
-        return false;
-      }
-    }, 'imageUrlPrefix must be an absolute http(s) origin, such as https://shop.example.com')
+    .refine(
+      isUrlBase,
+      'imageUrlPrefix must be an absolute http(s) address without a query or fragment, such as https://shop.example.com/media/',
+    )
+    .optional(),
+  listingUrlOrigin: z
+    .string()
+    .trim()
+    .refine(
+      isSiteOrigin,
+      'listingUrlOrigin must be an absolute http(s) origin, such as https://shop.example.com',
+    )
     .optional(),
   fields: z
     .object({
@@ -136,6 +155,9 @@ const inventoryResourceSchema = z.object({
       currency: z.string().min(1),
     })
     .catchall(z.string()),
+  // Optional with no default: a config without an answer keeps publishing the
+  // column's number unchanged.
+  priceUnit: z.enum(['whole', 'minor']).optional(),
   // Defaulted as a whole object, never per key: an absent block still means
   // "use Kasbly's own vocabulary", but a block the merchant partially filled in
   // is their declaration of which source values exist. Per-key defaults used to
@@ -169,6 +191,7 @@ const inventoryResourceSchema = z.object({
   attributes: z.record(z.string(), z.string()).optional(),
   searchableColumns: z.array(z.string()).optional(),
   filterableColumns: z.record(z.string(), filterableColumnSchema).optional(),
+  skippedLookups: z.array(z.string()).optional(),
   relations: z
     .record(z.string(), relationSchema)
     .superRefine((relations, ctx) => {
@@ -176,6 +199,13 @@ const inventoryResourceSchema = z.object({
       // alias, so `imageUrlField` and `flatten` must name an alias, not the column behind it.
       for (const [relationName, relation] of Object.entries(relations)) {
         const aliases = Object.keys(relation.fields);
+        if (relation.lookup && (!relation.flatten || relation.imageUrlField)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [relationName, 'lookup'],
+            message: `Relation "${relationName}": a lookup publishes one value, so it needs "flatten" and cannot set "imageUrlField".`,
+          });
+        }
         for (const selector of ['imageUrlField', 'flatten'] as const) {
           const value = relation[selector];
           if (value === undefined || Object.hasOwn(relation.fields, value)) continue;

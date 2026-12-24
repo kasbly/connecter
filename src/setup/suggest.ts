@@ -18,6 +18,27 @@ export interface RelationSuggestion {
 // Currency-suffixed price columns (`price_sar`, `sellingPriceUsd`).
 const CURRENCY_SUFFIX = '_?(sar|aed|usd|eur|gbp|kwd|qar|bhd|omr|egp|jod)';
 
+// Words that name a currency's smallest unit (`price_cents`, `amount_minor`).
+const MINOR_UNIT_WORDS = new Set(
+  'cent cents minor halala halalas fils baisa baisas penny pennies pence paisa paise piastre piastres centavo centavos kurus qirsh'.split(
+    ' ',
+  ),
+);
+
+/**
+ * Whether a column name says it stores money in the smallest unit. Matched by
+ * whole word, so `percent` and `cost_center` do not count.
+ */
+export function isMinorUnitColumnName(name: string): boolean {
+  const words = name
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z]+/);
+  return words.some(
+    (word) => MINOR_UNIT_WORDS.has(word) || /^(price|amount)(cents|halalas|fils|minor)$/.test(word),
+  );
+}
+
 // Standard field mappings — ordered by priority
 const FIELD_PATTERNS: {
   target: string;
@@ -181,13 +202,16 @@ export function assignAttributeKeys(input: {
   selectedColumns: string[];
   suggestedAttributes: ReadonlyMap<string, string>;
   listingUrlColumn: string | undefined;
+  /** Keys another source already publishes, such as a lookup table. */
+  reservedKeys?: Iterable<string>;
 }): { keyByColumn: Map<string, string>; notes: string[] } {
   const { selectedColumns, suggestedAttributes, listingUrlColumn } = input;
   const keyByColumn = new Map<string, string>();
   const notes: string[] = [];
   // The merchant already picked the listing page, so `attributes.url` is
   // reserved for it over a prechecked supplier/other URL column (#39098).
-  const usedKeys = new Set<string>(listingUrlColumn ? ['url'] : []);
+  const usedKeys = new Set<string>(input.reservedKeys);
+  if (listingUrlColumn) usedKeys.add('url');
   for (const columnName of selectedColumns) {
     // suggestedAttributes only has one entry per target: suggestFieldMappings
     // stops at the first matching column, so a second URL-shaped column
@@ -548,6 +572,131 @@ export function suggestRelations(
   }
 
   return suggestions;
+}
+
+// =========================================================================
+// Lookup Suggestions
+// =========================================================================
+
+export interface LookupSuggestion {
+  /** The lookup table and its referenced key. */
+  table: string;
+  keyColumn: string;
+  /** The listing column that holds that key. */
+  column: string;
+  /** The lookup column with the human-readable value. */
+  nameColumn: string;
+  publishAs: string;
+  /** Catalog facts a customer searches by; anything else defaults to No. */
+  recommended: boolean;
+}
+
+const LOOKUP_NAMES: [RegExp, string][] = [
+  [/^(product_?)?category$/i, 'category'],
+  [/^(brand|make|manufacturer)$/i, 'make'],
+  [/^model$/i, 'model'],
+  [/^colou?r$/i, 'color'],
+  [/^fuel(_?type)?$/i, 'fuelType'],
+  [/^(transmission(_?type)?|gearbox)$/i, 'transmission'],
+  [/^(drivetrain|drive_?type)$/i, 'drivetrain'],
+];
+
+// Response fields a lookup value must not stand in for.
+const LOOKUP_RESERVED_NAMES =
+  /^(external_?id|title|price|currency|status|state|description|images?|url)?$/i;
+
+function singularName(name: string): string {
+  return name.replace(/ies$/i, 'y').replace(/s$/i, '');
+}
+
+function pickLookupNameColumn(table: IntrospectedTable, keyColumn: string): string | undefined {
+  const singular = normalizeIdent(singularName(table.name));
+  const columns = table.columns.filter(
+    (column) => column.name !== keyColumn && (isTextColumn(column) || column.isEnum === true),
+  );
+  const patterns = [
+    (name: string) => /^(name|title|label)$/i.test(name),
+    (name: string) => [`${singular}name`, singular].includes(normalizeIdent(name)),
+    (name: string) => /^(name|title|label)_?(en|ar|english|arabic)$/i.test(name),
+  ];
+  for (const matches of patterns) {
+    const found = columns.find((column) => matches(column.name));
+    if (found) return found.name;
+  }
+  return undefined;
+}
+
+/**
+ * Single-column foreign keys from the listing table to a table with a name
+ * column (`products.brand_id` -> `brands.name`), in listing column order.
+ */
+export function suggestLookups(
+  mainTable: string,
+  idColumn: string,
+  tables: IntrospectedTable[],
+  foreignKeys: ForeignKeyInfo[],
+): LookupSuggestion[] {
+  const columnsPerConstraint = new Map<string, number>();
+  for (const fk of foreignKeys) {
+    if (fk.fromTable !== mainTable) continue;
+    columnsPerConstraint.set(
+      fk.constraintName,
+      (columnsPerConstraint.get(fk.constraintName) ?? 0) + 1,
+    );
+  }
+  const order =
+    tables.find((table) => table.name === mainTable)?.columns.map((column) => column.name) ?? [];
+
+  const found = foreignKeys
+    .filter(
+      (fk) =>
+        fk.fromTable === mainTable &&
+        fk.toTable !== mainTable &&
+        fk.fromColumn !== idColumn &&
+        columnsPerConstraint.get(fk.constraintName) === 1,
+    )
+    .flatMap((fk) => {
+      const table = tables.find((candidate) => candidate.name === fk.toTable);
+      const nameColumn = table && pickLookupNameColumn(table, fk.toColumn);
+      return nameColumn ? [{ fk, nameColumn }] : [];
+    })
+    .sort((a, b) => order.indexOf(a.fk.fromColumn) - order.indexOf(b.fk.fromColumn));
+
+  const stemOf = (column: string) => column.replace(/_?id$/i, '');
+  const canonical = (word: string) => LOOKUP_NAMES.find(([pattern]) => pattern.test(word))?.[1];
+  const publishAs = new Map<string, string>();
+  const used = new Set<string>();
+  const claim = (column: string, name: string | undefined) => {
+    if (name === undefined || publishAs.has(column) || used.has(name)) return;
+    publishAs.set(column, name);
+    used.add(name);
+  };
+  // The column's own name wins over its table's: `category_id` is the category
+  // even when `subcategory_id` points at the same table.
+  for (const { fk } of found) claim(fk.fromColumn, canonical(stemOf(fk.fromColumn)));
+  for (const { fk } of found) claim(fk.fromColumn, canonical(singularName(fk.toTable)));
+  for (const { fk } of found) {
+    const stem = stemOf(fk.fromColumn);
+    if (LOOKUP_RESERVED_NAMES.test(stem)) continue;
+    for (let suffix = 1; !publishAs.has(fk.fromColumn); suffix++) {
+      claim(fk.fromColumn, suffix === 1 ? stem : `${stem}_${suffix}`);
+    }
+  }
+
+  return found.flatMap(({ fk, nameColumn }) => {
+    const name = publishAs.get(fk.fromColumn);
+    if (name === undefined) return [];
+    return [
+      {
+        table: fk.toTable,
+        keyColumn: fk.toColumn,
+        column: fk.fromColumn,
+        nameColumn,
+        publishAs: name,
+        recommended: LOOKUP_NAMES.some(([, target]) => target === name),
+      },
+    ];
+  });
 }
 
 // =========================================================================

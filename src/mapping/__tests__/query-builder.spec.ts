@@ -8,6 +8,8 @@ import {
   splitConditions,
 } from '../query-builder.js';
 import { STATUS_VALUE_BTRIM_CHARS_SQL as BTRIM_CHARS } from '../field-mapper.js';
+import { safeNumericRangeExpression } from '../numeric-range.js';
+import { buildOrderByClause } from '../../db/postgres.adapter.js';
 import type { InventoryResourceConfig } from '../../config/config.types.js';
 
 const baseConfig: InventoryResourceConfig = {
@@ -1137,6 +1139,73 @@ describe('buildQuery', () => {
   });
 });
 
+describe('lookup relations (#44260)', () => {
+  const config: InventoryResourceConfig = {
+    ...baseConfig,
+    table: 'products',
+    searchableColumns: ['title'],
+    filterableColumns: {},
+    relations: {
+      brands__brand_id: {
+        table: 'brands',
+        foreignKey: '"id"',
+        referenceKey: '"brand_id"',
+        fields: { make: '"name"' },
+        flatten: 'make',
+        publishAs: 'make',
+        lookup: true,
+      },
+    },
+  };
+
+  it('filters on the looked-up value of the listing row', () => {
+    const { conditions, ignoredFilters } = buildQuery({ 'filter.make': 'Nike' }, config);
+
+    expect(ignoredFilters).toEqual([]);
+    expect(conditions).toEqual([
+      {
+        column: expect.stringMatching(
+          /^\(SELECT .*"name"::text AS value FROM "public"\."brands" .*"id" = "public"\."products"\."brand_id" .* LIMIT 1\)$/,
+        ),
+        operator: '=',
+        value: 'Nike',
+      },
+    ]);
+  });
+
+  it('searches the looked-up value', () => {
+    const { conditions } = buildQuery({ search: 'Nike' }, config);
+
+    expect(conditions.map((c) => c.column)).toEqual([
+      'title',
+      expect.stringContaining('FROM "public"."brands"'),
+    ]);
+  });
+
+  it('keeps an explicit filter of the same name', () => {
+    const { conditions } = buildQuery(
+      { 'filter.make': 'Nike' },
+      { ...config, filterableColumns: { make: { column: '"maker"', type: 'string' } } },
+    );
+
+    expect(conditions.map((c) => c.column)).toEqual(['"maker"']);
+  });
+
+  it('adds no filter for a flattened relation that is not a lookup', () => {
+    const { ignoredFilters } = buildQuery(
+      { 'filter.make': 'Nike' },
+      {
+        ...config,
+        relations: {
+          brands__brand_id: { ...config.relations!['brands__brand_id']!, lookup: false },
+        },
+      },
+    );
+
+    expect(ignoredFilters).toEqual(['make']);
+  });
+});
+
 describe('splitConditions', () => {
   it('separates ILIKE from other conditions', () => {
     const conditions = [
@@ -1146,5 +1215,106 @@ describe('splitConditions', () => {
     const { searchConditions, filterConditions } = splitConditions(conditions);
     expect(searchConditions).toHaveLength(1);
     expect(filterConditions).toHaveLength(1);
+  });
+});
+
+describe('priceUnit: minor (#44262)', () => {
+  const config: InventoryResourceConfig = {
+    table: 'products',
+    idColumn: 'id',
+    fields: { title: 'title', price: '"price_cents"', currency: "'SAR'" },
+    priceUnit: 'minor',
+    filterableColumns: {
+      minPrice: { column: '"price_cents"', type: 'gte' },
+      maxPrice: { column: 'price_cents', type: 'lte' },
+      price: { column: '"price_cents"', type: 'string' },
+      minStock: { column: 'stock', type: 'gte' },
+    },
+  };
+  const perRow: InventoryResourceConfig = {
+    ...config,
+    fields: { ...config.fields, currency: 'currency' },
+  };
+  const raw: InventoryResourceConfig = { ...config, priceUnit: undefined };
+  const converted = (divisor: string) =>
+    `((${safeNumericRangeExpression('"price_cents"')}) / ${divisor})`;
+
+  it.each([
+    ['filter.minPrice', '>='],
+    ['filter.maxPrice', '<='],
+    ['filter.priceMin', '>='],
+    ['filter.priceMax', '<='],
+    ['filter.price', '='],
+  ])('compares %s against the whole-currency amount', (param, operator) => {
+    const [condition] = buildQuery({ [param]: '500' }, config).conditions;
+    expect(condition).toMatchObject({ operator, value: 500 });
+    expect(condition!.column.replaceAll('(price_cents::', '("price_cents"::')).toBe(
+      converted('100'),
+    );
+  });
+
+  it.each([
+    ["'KWD'", '1000'],
+    ["'JPY'", '1'],
+  ])('divides by the fixed currency %s', (currency, divisor) => {
+    const [condition] = buildQuery(
+      { 'filter.minPrice': '5' },
+      { ...config, fields: { ...config.fields, currency } },
+    ).conditions;
+    expect(condition!.column).toBe(converted(divisor));
+  });
+
+  it('picks the divisor per row when the currency is a column', () => {
+    const [condition] = buildQuery({ 'filter.minPrice': '5' }, perRow).conditions;
+    expect(condition!.column).toContain('upper(btrim(currency::text,');
+    expect(condition!.column).toContain("'JPY'");
+    expect(condition!.column).toContain("'OMR', 'TND') THEN 1000 ELSE 100 END");
+  });
+
+  it('leaves filters on other columns and rejects a non-numeric price', () => {
+    expect(buildQuery({ 'filter.minStock': '5' }, config).conditions[0]!.column).toBe(
+      safeNumericRangeExpression('stock'),
+    );
+    expect(() => buildQuery({ 'filter.price': 'cheap' }, config)).toThrow(/finite number/);
+  });
+
+  it.each(['price', 'price_cents'])('sorts sortBy=%s by the converted amount', (sortBy) => {
+    expect(buildQuery({ sortBy }, perRow).sort).toMatchObject({
+      column: '"price_cents"',
+      numeric: true,
+      minorUnitCurrency: 'currency',
+    });
+  });
+
+  it('orders the database rows by the whole-currency amount', () => {
+    const fixed = { ...config, fields: { ...config.fields, currency: "'KWD'" } };
+    const { sort } = buildQuery({ sortBy: 'price', sortDirection: 'asc' }, fixed);
+    expect(buildOrderByClause(sort)).toBe(`${converted('1000')} ASC NULLS LAST, id DESC`);
+    expect(() => buildOrderByClause({ ...sort, minorUnitCurrency: 'x; DROP TABLE t' })).toThrow(
+      /unsafe column expression/,
+    );
+  });
+
+  it('does not convert another sort', () => {
+    expect(buildQuery({ sortBy: 'title' }, config).sort).not.toHaveProperty('minorUnitCurrency');
+    expect(buildQuery({}, config).sort).not.toHaveProperty('minorUnitCurrency');
+  });
+
+  it('builds the same query as before without an answer or for whole currency', () => {
+    for (const unchanged of [raw, { ...config, priceUnit: 'whole' as const }]) {
+      const query = buildQuery({ 'filter.minPrice': '5', sortBy: 'price' }, unchanged);
+      expect(query.conditions).toEqual([
+        { column: safeNumericRangeExpression('"price_cents"'), operator: '>=', value: 5 },
+      ]);
+      expect(query.sort).toEqual({
+        column: '"price_cents"',
+        direction: 'desc',
+        numeric: true,
+        tiebreaker: 'id',
+      });
+      expect(buildQuery({ 'filter.price': '5' }, unchanged).conditions).toEqual([
+        { column: '"price_cents"', operator: '=', value: '5' },
+      ]);
+    }
   });
 });

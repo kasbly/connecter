@@ -76,7 +76,7 @@ describe('connectorConfigSchema database TLS options', () => {
 });
 
 describe('connectorConfigSchema inventory fields', () => {
-  it('accepts a public image URL origin and rejects a path or non-http scheme', () => {
+  it('accepts a photo base with a folder, keeps the link address an origin', () => {
     const withPrefix = {
       ...createConfigInput(),
       resources: {
@@ -90,28 +90,30 @@ describe('connectorConfigSchema inventory fields', () => {
     expect(connectorConfigSchema.parse(withPrefix).resources.inventory.imageUrlPrefix).toBe(
       'https://shop.example.com',
     );
-    expect(() =>
+    const parseWith = (urls: Record<string, string>) =>
       connectorConfigSchema.parse({
         ...withPrefix,
-        resources: {
-          inventory: {
-            ...withPrefix.resources.inventory,
-            imageUrlPrefix: 'https://shop.example.com/store',
-          },
-        },
+        resources: { inventory: { ...withPrefix.resources.inventory, ...urls } },
+      }).resources.inventory;
+
+    expect(
+      parseWith({
+        imageUrlPrefix: 'https://cdn.example.com/media/',
+        listingUrlOrigin: 'https://shop.example.com',
       }),
-    ).toThrow();
-    expect(() =>
-      connectorConfigSchema.parse({
-        ...withPrefix,
-        resources: {
-          inventory: {
-            ...withPrefix.resources.inventory,
-            imageUrlPrefix: 'ftp://shop.example.com',
-          },
-        },
-      }),
-    ).toThrow();
+    ).toMatchObject({
+      imageUrlPrefix: 'https://cdn.example.com/media/',
+      listingUrlOrigin: 'https://shop.example.com',
+    });
+    for (const rejected of [
+      'ftp://shop.example.com',
+      'https://user@shop.example.com/media/',
+      'https://shop.example.com/media/?size=1',
+      'https://shop.example.com/media/#a',
+    ]) {
+      expect(() => parseWith({ imageUrlPrefix: rejected })).toThrow();
+    }
+    expect(() => parseWith({ listingUrlOrigin: 'https://shop.example.com/store' })).toThrow();
   });
 
   it('defaults schemas to public and keeps schemas separate from table names', () => {
@@ -435,5 +437,30 @@ describe('connectorConfigSchema server.trustedProxies', () => {
         server: { trustedProxies: '' },
       }),
     ).toThrow();
+  });
+});
+
+describe('connectorConfigSchema inventory priceUnit (#44262)', () => {
+  const parse = (priceUnit?: unknown) => {
+    const input = createConfigInput();
+    return connectorConfigSchema.parse({
+      ...input,
+      resources: {
+        inventory: {
+          ...input.resources.inventory,
+          ...(priceUnit === undefined ? {} : { priceUnit }),
+        },
+      },
+    }).resources.inventory;
+  };
+
+  it('keeps a saved answer and adds none to a config without one', () => {
+    expect(parse('minor').priceUnit).toBe('minor');
+    expect(parse('whole').priceUnit).toBe('whole');
+    expect(parse()).not.toHaveProperty('priceUnit');
+  });
+
+  it('rejects an unknown unit', () => {
+    expect(() => parse('cents')).toThrow();
   });
 });

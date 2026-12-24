@@ -230,6 +230,38 @@ function toFinitePrice(value: unknown): number {
   return Number.isFinite(price) ? price : Number.NaN;
 }
 
+// ISO 4217 currencies whose smallest unit is not a hundredth.
+export const ZERO_DECIMAL_CURRENCIES = [
+  'BIF',
+  'CLP',
+  'DJF',
+  'GNF',
+  'ISK',
+  'JPY',
+  'KMF',
+  'KRW',
+  'PYG',
+  'RWF',
+  'UGX',
+  'UYI',
+  'VND',
+  'VUV',
+  'XAF',
+  'XOF',
+  'XPF',
+];
+export const THREE_DECIMAL_CURRENCIES = ['BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND'];
+
+/**
+ * How many smallest units make one whole unit of `currency`, for a price column
+ * declared `priceUnit: minor`. An unrecognized code counts as two-decimal.
+ */
+export function minorUnitsPerWhole(currency: string): number {
+  const code = trimStatusValue(currency).toUpperCase();
+  if (ZERO_DECIMAL_CURRENCIES.includes(code)) return 1;
+  return THREE_DECIMAL_CURRENCIES.includes(code) ? 1000 : 100;
+}
+
 /**
  * Keep object-valued database fields from being silently serialized as
  * "[object Object]". Empty strings then fail the inventory wire contract with
@@ -540,12 +572,12 @@ export function mapRowToInventoryItem(
   }
 
   // WordPress and Magento frequently keep the public listing path in a
-  // permalink/href column rather than storing an absolute URL. Use the same
-  // configured public origin as images so Kasbly receives a customer-safe URL.
+  // permalink/href column rather than storing an absolute URL. Join it to the
+  // configured link origin so Kasbly receives a customer-safe URL.
   for (const key of LISTING_URL_ATTRIBUTE_KEYS) {
     const value = attributes[key];
     if (typeof value !== 'string') continue;
-    const url = normalizeListingUrl(value, config.imageUrlPrefix);
+    const url = normalizeListingUrl(value, getListingUrlBase(config));
     if (url) attributes[key] = url;
     else delete attributes[key];
   }
@@ -553,6 +585,8 @@ export function mapRowToInventoryItem(
   // Row images are emitted first so a primary image stored on the inventory row
   // remains first when it is supplemented by a related image table.
   const images = normalizeImageUrls(fields['images'], config.imageUrlPrefix);
+
+  let category = toMappedString(fields['category']);
 
   // Process relations
   if (config.relations) {
@@ -567,6 +601,14 @@ export function mapRowToInventoryItem(
             ...normalizeImageUrls(relationRow[relationConfig.imageUrlField], config.imageUrlPrefix),
           );
         }
+      } else if (relationConfig.lookup && relationConfig.flatten) {
+        // A NULL key or one with no match publishes nothing: the listing is
+        // still served, without this value.
+        const value = flattenRelationValue(relRows[0]?.[relationConfig.flatten]);
+        if (value === undefined) continue;
+        const name = relationConfig.publishAs ?? relationName;
+        if (name === 'category') category = value;
+        else attributes[name] = value;
       } else if (relationConfig.flatten) {
         // `publishAs` (when set by the wizard) is the semantic name AI card
         // templates expect (e.g. `features`); the map key itself stays the
@@ -609,13 +651,16 @@ export function mapRowToInventoryItem(
     }
   }
 
+  const currency = toMappedString(fields['currency']);
+  const price = toFinitePrice(fields['price']);
+
   return {
     externalId,
     title: toMappedString(fields['title']),
     description: toMappedString(fields['description']) || null,
-    price: toFinitePrice(fields['price']),
-    currency: toMappedString(fields['currency']),
-    category: toMappedString(fields['category']),
+    price: config.priceUnit === 'minor' ? price / minorUnitsPerWhole(currency) : price,
+    currency,
+    category,
     // A config with no `fields.status` at all declares the whole catalog live, so
     // it maps to ACTIVE. Once a status column IS mapped, a missing or newly
     // introduced source value stays non-sellable until the merchant maps it in
@@ -731,17 +776,18 @@ export function normalizeImageUrls(value: unknown, imageUrlPrefix?: string): str
  * Turn a configured per-listing URL into a public http(s) URL. Unlike images,
  * one invalid value simply means no customer link for that listing.
  */
-export function normalizeListingUrl(value: unknown, imageUrlPrefix?: string): string | undefined {
+export function normalizeListingUrl(value: unknown, listingUrlBase?: string): string | undefined {
   if (typeof value !== 'string') return undefined;
 
   const url = value.trim();
   if (!url) return undefined;
   if (/^https?:\/\//i.test(url)) return url;
 
-  const prefix = getImageUrlPrefix(imageUrlPrefix);
-  if (!prefix || url.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(url)) return undefined;
+  // Links only ever take the origin, even when photos live in a folder under it.
+  const origin = parseUrlBase(listingUrlBase)?.origin;
+  if (!origin || url.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(url)) return undefined;
 
-  return url.startsWith('/') ? `${prefix}${url}` : `${prefix}/${url}`;
+  return url.startsWith('/') ? `${origin}${url}` : `${origin}/${url}`;
 }
 
 /** Return configured listing URL values that leave the row without a public URL. */
@@ -755,7 +801,8 @@ export function getUnservableListingUrlValues(
     return typeof value === 'string' && value.trim() ? value : '';
   };
   const values = LISTING_URL_ATTRIBUTE_KEYS.map(read).filter(Boolean);
-  const unservable = values.filter((value) => !normalizeListingUrl(value, config.imageUrlPrefix));
+  const base = getListingUrlBase(config);
+  const unservable = values.filter((value) => !normalizeListingUrl(value, base));
   // A handle never takes the origin, and only matters when no other URL works.
   const handle = read('handle');
   if (handle && !normalizeListingUrl(handle) && unservable.length === values.length) {
@@ -764,15 +811,25 @@ export function getUnservableListingUrlValues(
   return unservable;
 }
 
-/** Return a normalized public origin, defensively ignoring invalid legacy config. */
-function getImageUrlPrefix(imageUrlPrefix: string | undefined): string | undefined {
-  if (!imageUrlPrefix) return undefined;
+function getListingUrlBase(config: InventoryResourceConfig): string | undefined {
+  return config.listingUrlOrigin || config.imageUrlPrefix;
+}
+
+/** Parse a configured public address, defensively ignoring invalid legacy config. */
+function parseUrlBase(value: string | undefined): URL | undefined {
+  if (!value) return undefined;
   try {
-    const url = new URL(imageUrlPrefix);
-    return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : undefined;
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url : undefined;
   } catch {
     return undefined;
   }
+}
+
+/** The photo base: origin plus any folder, without a trailing slash. */
+function getImageUrlPrefix(imageUrlPrefix: string | undefined): string | undefined {
+  const url = parseUrlBase(imageUrlPrefix);
+  return url && `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
 }
 
 export function resolveColumnValue(row: Record<string, unknown>, columnExpr: string): unknown {

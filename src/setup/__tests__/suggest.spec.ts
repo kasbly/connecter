@@ -13,6 +13,7 @@ import {
   suggestInStockFilter,
   suggestSoftDeleteColumn,
   suggestRelations,
+  suggestLookups,
   suggestSearchableColumns,
   getSearchableColumnDefault,
   getInStockFilterDefault,
@@ -23,6 +24,7 @@ import {
   classifyRelationType,
   suggestJoinColumn,
   isListingUrlColumn,
+  isMinorUnitColumnName,
 } from '../suggest.js';
 import type { IntrospectedColumn, IntrospectedTable, ForeignKeyInfo } from '../introspect.js';
 
@@ -840,6 +842,84 @@ describe('classifyRelationType', () => {
   });
 });
 
+describe('suggestLookups (#44260)', () => {
+  const table = (name: string, columns: string[]): IntrospectedTable => ({
+    name,
+    kind: 'table',
+    rowCount: 2,
+    columns: columns.map((column) => ({
+      name: column,
+      type: column === 'id' || /_id$/.test(column) ? 'integer' : 'text',
+      nullable: true,
+      isPrimaryKey: column === 'id',
+    })),
+  });
+  const fk = (fromColumn: string, toTable: string, constraintName = fromColumn) => ({
+    constraintName,
+    fromTable: 'products',
+    fromColumn,
+    toTable,
+    toColumn: 'id',
+  });
+  const lookups = (columns: string[], tables: IntrospectedTable[], fks: ForeignKeyInfo[]) =>
+    suggestLookups('products', 'id', [table('products', ['id', ...columns]), ...tables], fks);
+
+  it('names each lookup after what its column holds, in listing column order', () => {
+    const result = lookups(
+      ['brand_id', 'category_id', 'supplier_id'],
+      [
+        table('brands', ['id', 'name']),
+        table('categories', ['id', 'category_name']),
+        table('suppliers', ['id', 'name_en']),
+      ],
+      [fk('supplier_id', 'suppliers'), fk('category_id', 'categories'), fk('brand_id', 'brands')],
+    );
+
+    expect(result.map((l) => [l.column, l.publishAs, l.nameColumn, l.recommended])).toEqual([
+      ['brand_id', 'make', 'name', true],
+      ['category_id', 'category', 'category_name', true],
+      ['supplier_id', 'supplier', 'name_en', false],
+    ]);
+  });
+
+  it('gives the canonical name to one column only', () => {
+    const result = lookups(
+      ['subcategory_id', 'category_id'],
+      [table('categories', ['id', 'name'])],
+      [fk('subcategory_id', 'categories'), fk('category_id', 'categories')],
+    );
+
+    expect(result.map((l) => l.publishAs)).toEqual(['subcategory', 'category']);
+  });
+
+  it('falls back to the table name for an abbreviated column', () => {
+    expect(
+      lookups(['cat_id'], [table('categories', ['id', 'title'])], [fk('cat_id', 'categories')])[0]
+        ?.publishAs,
+    ).toBe('category');
+  });
+
+  it('skips composite keys, self references, status tables and tables without a name', () => {
+    expect(
+      lookups(
+        ['tenant_id', 'brand_id', 'parent_id', 'status_id', 'warehouse_id'],
+        [
+          table('brands', ['id', 'name']),
+          table('statuses', ['id', 'name']),
+          table('warehouses', ['id', 'address', 'notes']),
+        ],
+        [
+          fk('tenant_id', 'brands', 'composite'),
+          fk('brand_id', 'brands', 'composite'),
+          fk('parent_id', 'products'),
+          fk('status_id', 'statuses'),
+          fk('warehouse_id', 'warehouses'),
+        ],
+      ),
+    ).toEqual([]);
+  });
+});
+
 describe('suggestJoinColumn', () => {
   it('matches <table>_id on a plural inventory table', () => {
     expect(
@@ -1460,4 +1540,26 @@ describe('suggestFilterableColumns', () => {
 
     expect(filterNames).toEqual(expect.arrayContaining(['fuelType', 'minPrice', 'maxPrice']));
   });
+});
+
+describe('isMinorUnitColumnName (#44262)', () => {
+  it.each([
+    'price_cents',
+    'amount_minor',
+    'price_halalas',
+    'priceCents',
+    'PRICE_IN_CENTS',
+    'pricecents',
+    'unit_amount_minor',
+    'price_fils',
+  ])('asks about %s', (name) => {
+    expect(isMinorUnitColumnName(name)).toBe(true);
+  });
+
+  it.each(['price', 'price_sar', 'amount', 'discount_percent', 'cost_center', 'price_minimum'])(
+    'does not ask about %s',
+    (name) => {
+      expect(isMinorUnitColumnName(name)).toBe(false);
+    },
+  );
 });

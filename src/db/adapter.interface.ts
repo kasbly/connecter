@@ -48,6 +48,12 @@ export interface SortOptions {
    */
   numeric?: boolean;
   /**
+   * Set with `numeric` when the column holds prices in the currency's smallest
+   * unit: order by the whole-currency amount. The value is the
+   * `fields.currency` mapping (a column or a quoted literal).
+   */
+  minorUnitCurrency?: string;
+  /**
    * Order a `text`/`varchar` column of ISO-8601 timestamps by the instant it
    * represents instead of its characters (`13:00+03:00` is 10:00 UTC, before
    * `11:30Z`). Rows that are not supported ISO text sort after those that are,

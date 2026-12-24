@@ -93,7 +93,21 @@ export interface RelationConfig {
    * `attributes[...]` is written under this name instead of the map key.
    */
   publishAs?: string;
+  /**
+   * The listing row points at this table (`products.brand_id` -> `brands.id`):
+   * `foreignKey` is the lookup table's key and `referenceKey` the listing
+   * column. The one `flatten` value is published as text, not a list, under
+   * `publishAs` (`category` fills the listing's category), and
+   * `filter.<publishAs>` compares it.
+   */
+  lookup?: boolean;
 }
+
+/**
+ * How the mapped price column stores money: `whole` currency (499) or the
+ * currency's smallest unit (49900 cents or halalas for 499).
+ */
+export type PriceUnit = 'whole' | 'minor';
 
 export interface InventoryResourceConfig {
   /** PostgreSQL schema containing the inventory table. Defaults to the public schema. */
@@ -104,9 +118,13 @@ export interface InventoryResourceConfig {
   updatedAtColumn?: string;
   /** Units for a numeric Unix timestamp column; omitted for SQL timestamps. */
   updatedAtEpoch?: 's' | 'ms';
-  /** Public http(s) origin used to resolve site-relative image paths. */
+  /** Public http(s) address, with any folder, used to resolve relative image paths. */
   imageUrlPrefix?: string;
+  /** Public http(s) origin for relative listing links; defaults to the origin of imageUrlPrefix. */
+  listingUrlOrigin?: string;
   fields: Record<string, string>;
+  /** Unit of the `fields.price` column; omitted means the number is published as it is. */
+  priceUnit?: PriceUnit;
   /** Values used by the source system for each Kasbly inventory status. */
   statusValues?: StatusValuesConfig;
   /** Non-sellable status assigned when a source value is not in statusValues. */
@@ -115,6 +133,8 @@ export interface InventoryResourceConfig {
   searchableColumns?: string[];
   filterableColumns?: Record<string, FilterableColumnConfig>;
   relations?: Record<string, RelationConfig>;
+  /** Listing columns whose lookup the merchant declined, so a setup rerun keeps that answer. */
+  skippedLookups?: string[];
 }
 
 export interface ResourcesConfig {

@@ -1,4 +1,9 @@
-import { STATUS_VALUE_BTRIM_CHARS_SQL } from './field-mapper.js';
+import {
+  minorUnitsPerWhole,
+  STATUS_VALUE_BTRIM_CHARS_SQL,
+  THREE_DECIMAL_CURRENCIES,
+  ZERO_DECIMAL_CURRENCIES,
+} from './field-mapper.js';
 
 /**
  * PostgreSQL evaluates `AND` terms in an order of its choosing, so a regex
@@ -20,4 +25,24 @@ export function safeNumericRangeExpression(column: string): string {
   // publishing) also ignores tabs, CR/LF, NBSP and BOM, so trim the same set.
   const textValue = `btrim(${column}::text, ${STATUS_VALUE_BTRIM_CHARS_SQL})`;
   return `CASE WHEN ${textValue} ~ '${NUMERIC_TEXT_PATTERN}' THEN ${textValue}::numeric END`;
+}
+
+function sqlList(codes: readonly string[]): string {
+  return codes.map((code) => `'${code}'`).join(', ');
+}
+
+/**
+ * SQL counterpart of the `priceUnit: minor` conversion the mapper publishes, so
+ * range filters and price sorting compare whole currency too. `currency` is the
+ * `fields.currency` mapping: a quoted literal such as `'SAR'`, or a column read
+ * per row.
+ */
+export function wholePriceExpression(column: string, currency: string): string {
+  const literal = /^'(.+)'$/.exec(currency.trim());
+  const code = `upper(btrim(${currency}::text, ${STATUS_VALUE_BTRIM_CHARS_SQL}) COLLATE "C")`;
+  const divisor = literal
+    ? String(minorUnitsPerWhole(literal[1]!))
+    : `CASE WHEN ${code} IN (${sqlList(ZERO_DECIMAL_CURRENCIES)}) THEN 1 ` +
+      `WHEN ${code} IN (${sqlList(THREE_DECIMAL_CURRENCIES)}) THEN 1000 ELSE 100 END`;
+  return `((${safeNumericRangeExpression(column)}) / ${divisor})`;
 }

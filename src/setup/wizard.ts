@@ -16,6 +16,7 @@ import { loadConfig, parseConnectorConfig } from '../config/config.loader.js';
 import type {
   AuthKeyConfig,
   ConnectorConfig,
+  PriceUnit,
   RelationConfig,
   UnknownStatusPolicy,
 } from '../config/config.types.js';
@@ -41,6 +42,7 @@ import {
   suggestInStockFilter,
   suggestSoftDeleteColumn,
   suggestRelations,
+  suggestLookups,
   suggestSearchableColumns,
   suggestFilterableColumns,
   suggestImageTypeColumn,
@@ -60,6 +62,7 @@ import {
   isTagListColumn,
   assignAttributeKeys,
   isListingUrlColumn,
+  isMinorUnitColumnName,
   type FilterableColumnSuggestion,
   type RelationSuggestion,
 } from './suggest.js';
@@ -70,6 +73,8 @@ import {
   pickImageUrlColumn,
   readSavedRelation,
 } from './relation-columns.js';
+import { collectLookups, formatLeftOutIdColumns } from './lookups.js';
+import { collectPublicUrls, formatPhotoAddressPreview } from './public-urls.js';
 import {
   normalizeStatusValue,
   toStatusValueToken,
@@ -512,7 +517,7 @@ export function getFieldMappingPrompt(
   return {
     message:
       field === 'images'
-        ? 'Which column contains the images? (one URL or path, a PostgreSQL text array, or a JSON array of URLs or {"src": "..."} / {"url": "..."} objects; e.g. ["https://example.com/photo.jpg"]). Absolute http(s) URLs work directly. Site-relative paths such as "/uploads/car-123.jpg" and bare filenames such as "car-123.jpg" work when you enter the public site origin in Step 6a.'
+        ? 'Which column contains the images? (one URL or path, a PostgreSQL text array, or a JSON array of URLs or {"src": "..."} / {"url": "..."} objects; e.g. ["https://example.com/photo.jpg"]). Absolute http(s) URLs work directly. Site-relative paths such as "/uploads/car-123.jpg" and bare filenames such as "car-123.jpg" work when you enter the public photo base address in Step 6a.'
         : `Which column contains the ${field}?`,
     choices,
     default: defaultValue,
@@ -1365,11 +1370,30 @@ export async function runWizard(): Promise<void> {
   }
   const allColumnNames = selectedTable.columns.map((c) => c.name);
 
+  // Values held in their own tables (`products.brand_id` -> `brands.name`).
+  // Asked first: an accepted category lookup answers the category question.
+  const { lookups, skippedLookups, askedLookupRelations } = await collectLookups({
+    suggestions: suggestLookups(selectedTableName, idColumn, result.tables, result.foreignKeys),
+    existingInventory: sameTable ? existingInventory : undefined,
+    selectedSchema,
+    tables: result.tables,
+    fieldSuggestions: suggestions,
+    quote: quoteIfNeeded,
+  });
+  const lookupNames = new Set(
+    Object.entries(lookups).map(([name, relation]) => relation.publishAs ?? name),
+  );
+
   const fieldMappings: Partial<Record<FieldMappingTarget, string>> = {};
   let statusValues: StatusValuesConfig | undefined;
   let unknownStatusPolicy: UnknownStatusPolicy | undefined;
-  const mappedColumnNames = new Set<string>();
+  let priceUnit: PriceUnit | undefined;
+  // A lookup's key column is published through the lookup, not as an id value.
+  const mappedColumnNames = new Set(
+    Object.values(lookups).map((relation) => unquoteIdentifier(relation.referenceKey)),
+  );
   for (const field of FIELD_MAPPING_TARGETS) {
+    if (lookupNames.has(field)) continue;
     const suggestedColumn = suggestions.find(
       (suggestion) => suggestion.mappingType === 'field' && suggestion.suggestedMapping === field,
     )?.columnName;
@@ -1430,6 +1454,23 @@ export async function runWizard(): Promise<void> {
 
     fieldMappings[field] = quoteIfNeeded(selectedValue);
     mappedColumnNames.add(selectedValue);
+    if (field === 'price') {
+      // A saved answer (also one added by hand) stays with the column it described.
+      const savedUnit =
+        sameTable && getExistingMappingSelection(existingMapping, [selectedValue]) === selectedValue
+          ? existingInventory.priceUnit
+          : undefined;
+      priceUnit = isMinorUnitColumnName(selectedValue)
+        ? await select<PriceUnit>({
+            message: `Does ${selectedValue} hold whole currency or the smallest unit (cents, halalas, fils)?`,
+            choices: [
+              { name: 'Smallest unit: 49900 means 499 SAR, or 49.900 KWD', value: 'minor' },
+              { name: 'Whole currency: 49900 means 49900', value: 'whole' },
+            ],
+            default: savedUnit ?? 'minor',
+          })
+        : savedUnit;
+    }
     if (field === 'status') {
       const sameStatusColumn =
         existingInventory !== undefined &&
@@ -1577,6 +1618,7 @@ export async function runWizard(): Promise<void> {
     selectedColumns: additionalAttributes,
     suggestedAttributes,
     listingUrlColumn,
+    reservedKeys: lookupNames,
   });
   notes.forEach((note) => console.log(note));
   const attributes: Record<string, string> = listingUrlColumn
@@ -1629,6 +1671,7 @@ export async function runWizard(): Promise<void> {
 
   // Step 3c: Filterable Columns
   console.log('\nStep 3c: Filter Configuration');
+  // A lookup brings its own filter, reading the value it publishes.
   const filterSuggestions = suggestFilterableColumns(
     selectedTable.columns,
     [
@@ -1656,7 +1699,7 @@ export async function runWizard(): Promise<void> {
         })),
     ],
     [...attributeKeyByColumn.keys()],
-  );
+  ).filter((filter) => !lookupNames.has(filter.filterName));
 
   let selectedFilters: FilterableColumnSuggestion[] = [];
   if (filterSuggestions.length > 0) {
@@ -1799,6 +1842,7 @@ export async function runWizard(): Promise<void> {
     existingConfig?.resources.inventory.attributes ?? {},
   )) {
     if (key === 'url' || key in attributes || reachableAttributeTargets.has(key)) continue;
+    if (lookupNames.has(key)) continue;
     // A column saved under its own name had a checkbox, so leaving it unticked
     // is deliberate even when its suggested key differs.
     if (unmappedColumns.some((c) => c.name === key && quoteIfNeeded(c.name) === column)) continue;
@@ -1819,8 +1863,8 @@ export async function runWizard(): Promise<void> {
     result.tables,
     result.foreignKeys,
   );
-  const relations: Record<string, RelationConfig> = {};
-  const askedRelationNames = new Set<string>();
+  const relations: Record<string, RelationConfig> = { ...lookups };
+  const askedRelationNames = new Set<string>(askedLookupRelations);
   const carriedRelations = new Map<string, RelationConfig>();
   const extraSchemaTables = new Map<string, IntrospectedTable[] | null>();
   for (const [name, relation] of Object.entries(existingInventory?.relations ?? {})) {
@@ -2076,6 +2120,13 @@ export async function runWizard(): Promise<void> {
     relations[name] = relation;
   }
 
+  const leftOutNote = formatLeftOutIdColumns(
+    allColumnNames,
+    [idColumn, updatedAtColumn, ...mappedColumnNames],
+    relations,
+  );
+  if (leftOutNote) console.log(leftOutNote);
+
   // A blob/bytea column can never become images[] (#28247) — if the operator
   // left the images field unmapped and never configured an images relation
   // either, point them at what would actually work instead of shipping a
@@ -2258,35 +2309,20 @@ export async function runWizard(): Promise<void> {
       `\nDropped existing mappings whose column is not on ${selectedTableName}: ${droppedStaleMappings.join(', ')}`,
     );
   }
+  // A saved column filter must not override the value a lookup publishes.
+  for (const name of lookupNames) delete carriedForwardFilterableColumns[name];
   const filterableColumns = {
     ...carriedForwardFilterableColumns,
     ...filterableColumnsFromSelection,
   };
 
   const hasListingUrlAttribute = LISTING_URL_ATTRIBUTE_KEYS.some((key) => Boolean(attributes[key]));
-  // WordPress and Magento commonly store public image and permalink paths
-  // relative to the site origin. Ask whenever either mapping needs resolving.
-  let imageUrlPrefix = existingInventory?.imageUrlPrefix;
-  if (fieldMappings.images || hasImagesRelation || hasListingUrlAttribute) {
-    console.log('\nStep 6a: Public URL origin');
-    const configuredPrefix = await input({
-      message:
-        'Public site origin for relative image or listing paths (for example https://shop.example.com). Leave blank when URLs are already absolute:',
-      default: imageUrlPrefix,
-      validate: (value) => {
-        const origin = value.trim();
-        return (
-          !origin ||
-          isPublicImageUrlOrigin(origin) ||
-          'Enter an absolute http(s) origin without a path, query, or fragment.'
-        );
-      },
-    });
-    // Inquirer only returns strings after validation; retain this guard for
-    // non-interactive callers that bypass a prompt's validator.
-    const origin = typeof configuredPrefix === 'string' ? configuredPrefix.trim() : '';
-    imageUrlPrefix = isPublicImageUrlOrigin(origin) ? origin : undefined;
-  }
+  const hasPhotos = Boolean(fieldMappings.images || hasImagesRelation);
+  const publicUrls = await collectPublicUrls({
+    existingInventory,
+    hasPhotos,
+    hasListingUrls: hasListingUrlAttribute,
+  });
 
   const config = {
     ...existingConfig,
@@ -2343,8 +2379,9 @@ export async function runWizard(): Promise<void> {
         idColumn: quoteIfNeeded(idColumn),
         ...(updatedAtColumn ? { updatedAtColumn: quoteIfNeeded(updatedAtColumn) } : {}),
         ...(updatedAtEpoch ? { updatedAtEpoch } : {}),
-        ...(imageUrlPrefix ? { imageUrlPrefix } : {}),
+        ...publicUrls,
         fields,
+        ...(priceUnit ? { priceUnit } : {}),
         ...(statusValues ? { statusValues } : {}),
         ...(unknownStatusPolicy ? { unknownStatusPolicy } : {}),
         ...(Object.keys(attributes).length > 0 ? { attributes } : {}),
@@ -2354,6 +2391,7 @@ export async function runWizard(): Promise<void> {
           : {}),
         ...(Object.keys(filterableColumns).length > 0 ? { filterableColumns } : {}),
         ...(Object.keys(relations).length > 0 ? { relations } : {}),
+        ...(skippedLookups.length > 0 ? { skippedLookups } : {}),
       },
     },
   };
@@ -2397,6 +2435,8 @@ export async function runWizard(): Promise<void> {
       unservableListingUrlIds,
       unsearchableRelations,
       unreadableUpdatedAtIds,
+      sampleImageUrl,
+      sampleListing,
     } = await probeInventoryResource(validationAdapter, config.resources.inventory);
     hasUnservableListingUrls = unservableListingUrlIds.length > 0;
     // Mirrors `npm run validate` (cli.ts): an unmapped source status is silently
@@ -2409,12 +2449,19 @@ export async function runWizard(): Promise<void> {
     if (warning) console.warn(`Warning: ${warning}`);
     const imageWarning = formatUnservableImageWarning(unservableImageIds);
     if (imageWarning) console.warn(`Warning: ${imageWarning}`);
+    if (hasPhotos) console.log(formatPhotoAddressPreview(sampleImageUrl));
     const updatedAtWarning = formatUnreadableUpdatedAtWarning(unreadableUpdatedAtIds);
     if (updatedAtWarning) console.warn(`Warning: ${updatedAtWarning}`);
     const listingUrlWarning = formatUnservableListingUrlWarning(unservableListingUrlIds);
     if (listingUrlWarning) console.warn(`Warning: ${listingUrlWarning}`);
     const unsearchableRelationWarning = formatUnsearchableRelationWarning(unsearchableRelations);
     if (unsearchableRelationWarning) console.warn(`Warning: ${unsearchableRelationWarning}`);
+    // Every value can be valid and still wrong (a price 100 times too high), so
+    // show one listing the way customers will see it.
+    if (sampleListing) {
+      const { title, price, currency } = sampleListing;
+      console.log(`\nSample listing: ${title} — ${price} ${currency}`);
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const isWireContractFailure = message.startsWith(
@@ -2800,22 +2847,6 @@ function isPasswordAuthFailure(error: unknown): boolean {
 /** Convert the legacy container-only host value back to the host-side default on reruns. */
 export function getSetupHostDefault(host: string | undefined): string {
   return host === 'host.docker.internal' ? 'localhost' : (host ?? 'localhost');
-}
-
-function isPublicImageUrlOrigin(value: string): boolean {
-  try {
-    const parsed = new URL(value);
-    return (
-      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-      parsed.username === '' &&
-      parsed.password === '' &&
-      parsed.pathname === '/' &&
-      parsed.search === '' &&
-      parsed.hash === ''
-    );
-  } catch {
-    return false;
-  }
 }
 
 /** Format a concise YAML-style preview of changes to wizard-owned inventory mappings. */
