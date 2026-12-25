@@ -212,6 +212,37 @@ describe('connectorConfigSchema inventory fields', () => {
     expect(() => connectorConfigSchema.parse(config)).toThrow();
   });
 
+  it('requires plain column names on a relation through a join table', () => {
+    const parse = (foreignKey: string) => {
+      const input = createConfigInput();
+      return connectorConfigSchema.parse({
+        ...input,
+        resources: {
+          inventory: {
+            ...input.resources.inventory,
+            relations: {
+              tags: {
+                table: 'product_tags',
+                foreignKey,
+                referenceKey: 'id',
+                fields: { tags: '"name"' },
+                flatten: 'tags',
+                through: { table: 'tags', column: '"tag_id"', key: '"id"' },
+              },
+            },
+            skippedJoins: ['product_media__media_id'],
+          },
+        },
+      }).resources.inventory;
+    };
+
+    expect(parse('"product_id"')).toMatchObject({
+      relations: { tags: { through: { table: 'tags' } } },
+      skippedJoins: ['product_media__media_id'],
+    });
+    expect(() => parse('lower(product_id)')).toThrow(/must each name one column/);
+  });
+
   it('accepts an optional relation orderBy', () => {
     const config = connectorConfigSchema.parse({
       ...createConfigInput(),
@@ -462,5 +493,25 @@ describe('connectorConfigSchema inventory priceUnit (#44262)', () => {
 
   it('rejects an unknown unit', () => {
     expect(() => parse('cents')).toThrow();
+  });
+});
+
+describe('connectorConfigSchema inventory priceFallback (#44473)', () => {
+  const parse = (priceFallback: unknown) => {
+    const input = createConfigInput();
+    return connectorConfigSchema.parse({
+      ...input,
+      resources: { inventory: { ...input.resources.inventory, priceFallback } },
+    }).resources.inventory.priceFallback;
+  };
+
+  it('accepts a column name or a declined offer', () => {
+    expect(parse('"Regular Price"')).toBe('"Regular Price"');
+    expect(parse(false)).toBe(false);
+  });
+
+  it('rejects SQL and true', () => {
+    expect(() => parse('COALESCE(sale_price, regular_price)')).toThrow(/one column name/);
+    expect(() => parse(true)).toThrow();
   });
 });

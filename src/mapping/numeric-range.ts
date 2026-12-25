@@ -27,6 +27,18 @@ export function safeNumericRangeExpression(column: string): string {
   return `CASE WHEN ${textValue} ~ '${NUMERIC_TEXT_PATTERN}' THEN ${textValue}::numeric END`;
 }
 
+/**
+ * SQL counterpart of the `priceFallback` rule the mapper publishes: the sale
+ * column while it is set and above 0, otherwise the regular column.
+ */
+export function fallbackPriceExpression(column: string, fallback: string): string {
+  const salePrice = safeNumericRangeExpression(column);
+  return (
+    `CASE WHEN ${column} IS NULL OR btrim(${column}::text, ${STATUS_VALUE_BTRIM_CHARS_SQL}) = '' ` +
+    `OR (${salePrice}) <= 0 THEN ${safeNumericRangeExpression(fallback)} ELSE ${salePrice} END`
+  );
+}
+
 function sqlList(codes: readonly string[]): string {
   return codes.map((code) => `'${code}'`).join(', ');
 }
@@ -37,12 +49,15 @@ function sqlList(codes: readonly string[]): string {
  * `fields.currency` mapping: a quoted literal such as `'SAR'`, or a column read
  * per row.
  */
-export function wholePriceExpression(column: string, currency: string): string {
+export function wholePriceExpression(column: string, currency: string, fallback?: string): string {
   const literal = /^'(.+)'$/.exec(currency.trim());
   const code = `upper(btrim(${currency}::text, ${STATUS_VALUE_BTRIM_CHARS_SQL}) COLLATE "C")`;
   const divisor = literal
     ? String(minorUnitsPerWhole(literal[1]!))
     : `CASE WHEN ${code} IN (${sqlList(ZERO_DECIMAL_CURRENCIES)}) THEN 1 ` +
       `WHEN ${code} IN (${sqlList(THREE_DECIMAL_CURRENCIES)}) THEN 1000 ELSE 100 END`;
-  return `((${safeNumericRangeExpression(column)}) / ${divisor})`;
+  const amount = fallback
+    ? fallbackPriceExpression(column, fallback)
+    : safeNumericRangeExpression(column);
+  return `((${amount}) / ${divisor})`;
 }

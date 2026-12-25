@@ -68,6 +68,10 @@ resources:
     # (49900 = 499 SAR). Prices and price filters are then in whole currency.
     # priceUnit: minor
 
+    # Set when `fields.price` is a sale column that is empty (or 0) for items
+    # not on sale; those listings are then published at this column's price.
+    # priceFallback: 'regular_price'
+
     # Map source-system availability terms to Kasbly's five status tokens.
     # Omit the whole block to accept ACTIVE, DRAFT, RESERVED, SOLD, and EXPIRED
     # (case-insensitive). Tokens you leave out of a block you do provide have no

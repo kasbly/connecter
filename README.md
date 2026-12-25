@@ -28,7 +28,7 @@ npm ci
 npm run setup
 ```
 
-The wizard connects to your database, introspects tables/columns/foreign keys, and auto-generates `connector.config.yml` + `.env` with sensible defaults. It also asks which reverse proxy will front the connector. Choosing the bundled Caddy proxy also asks for a public DNS name, writes `CONNECTOR_DOMAIN` and `server.trustedProxies`, and ends by recommending `docker compose up -d` (or `docker compose restart connector` after a rerun). It keeps the host-side `DB_HOST` for setup and validation, while Docker uses `CONNECTOR_CONTAINER_DB_HOST` when a loopback database must be reached from the container. Choosing your own proxy or none skips the public-DNS-name prompt entirely and instead recommends `npm run build && npm start` — the bundled Caddy service must not be started in either case, since its traffic would arrive from Caddy's fixed internal address rather than from the internet or your own proxy. Choosing "None" also writes `CONNECTOR_BIND=0.0.0.0` so that if you run the Docker deployment instead, its published port is actually reachable from the network. With Docker, start only the connector with `docker compose up -d connector`: that leaves the bundled Caddy service stopped, with no edit to `docker-compose.yml`.
+The wizard connects to your database, introspects tables/columns/foreign keys, and auto-generates `connector.config.yml` + `.env` with sensible defaults. It also asks which reverse proxy will front the connector. Choosing the bundled Caddy proxy also asks for a public DNS name, writes `CONNECTOR_DOMAIN` and `server.trustedProxies`, and ends by recommending `docker compose up -d` (or `docker compose restart connector` after a rerun). Choosing your own proxy or none skips the public-DNS-name prompt entirely and instead recommends `npm run build && npm start` — the bundled Caddy service must not be started in either case, since its traffic would arrive from Caddy's fixed internal address rather than from the internet or your own proxy. For every choice, setup keeps the host-side `DB_HOST` for setup and validation, while Docker uses `CONNECTOR_CONTAINER_DB_HOST` when a loopback database must be reached from the container. Choosing "None" also writes `CONNECTOR_BIND=0.0.0.0` so that if you run the Docker deployment instead, its published port is actually reachable from the network. With Docker, start only the connector with `docker compose up -d connector`: that leaves the bundled Caddy service stopped, with no edit to `docker-compose.yml`.
 
 #### Lookup tables (brand, category)
 
@@ -60,6 +60,68 @@ relations:
 A hand-written lookup is filterable as `filter.<publishAs>`; an entry of the same name
 under `filterableColumns` takes precedence. A setup rerun removes such an entry when the
 lookup's own question is accepted, so the filter reads the value the lookup publishes.
+
+#### Join tables (categories, tags, photos)
+
+When a listing can have several values (`product_categories(product_id, category_id)`),
+setup looks for a table with one single-column foreign key to the listing table and one
+to another table, and asks, for example, "Publish categories.name through
+product_categories?" or "Use media.url as product photos, through product_media?".
+
+- Names are published as a list (`attributes.tags`), searched by `search`, and
+  `filter.tags` matches any entry.
+- Categories also fill the listing's `category` with the first one (by an `is_primary`
+  or `position` column on the join table, otherwise by name). The whole list is
+  `attributes.categories`, and `filter.category` matches any entry. When the listing
+  already has a category, the list is published and filtered as `categories` only.
+- Photos follow a `position` column on the join table when there is one.
+
+Catalog facts (category, tags, brand, colour and the like) and photo tables default to
+Yes, anything else to No, and a rerun keeps your answers.
+
+Setup says when it cannot publish a join table: it links to more than one other table, a
+foreign key spans several columns, the other table has no name or photo URL column, or a
+`type` column means photos cannot be told apart from other files. Join tables without
+foreign keys are not recognised. For these, create a view with one row per listing that
+gathers the values (for example with `array_agg`) and select it as the inventory table,
+or write the relation by hand:
+
+```yaml
+relations:
+  categories:
+    table: 'product_categories' # the join table
+    foreignKey: '"product_id"' # its column holding the listing key
+    referenceKey: '"id"' # that key on the listing table
+    through:
+      table: 'categories'
+      column: '"category_id"' # join table column pointing at it
+      key: '"id"' # the column it references
+    fields: { category: '"name"' } # columns of `through.table`
+    flatten: 'category'
+    publishAs: 'category'
+    orderBy: { column: '"position"', direction: 'asc' } # a join table column
+```
+
+In such a relation `filter` applies to the join table's rows.
+
+#### Status tables
+
+A status held in its own table (`products.status_id` → `statuses.id`) is mapped as the
+status column, not published as a lookup. Setup preselects a single-column foreign key
+named `status_id`, `listing_status_id` or `state_id` when its table has a name column
+(`state_id` only when at least one of the names is a status) and no status column sits on
+the listing table. Each value is asked with its name, for example
+`Which Kasbly status matches "2" (Sold)?`, and names such as Available, Sold or Draft
+are preselected. The config keeps the source ids under `statusValues`.
+
+#### Yes/no status columns
+
+A boolean `sold` or `is_sold` column is preselected as the status column when nothing
+else holds the status. Each value is asked by column, for example
+`is_sold = true: which Kasbly status is that?`. The suggested answer follows the column
+name: a sold column reads `true` as Sold, an archived, disabled or hidden column reads it
+as Draft, and an available, in-stock or published column reads it as Active. For any
+other name nothing is preselected, and an unmapped value uses `unknownStatusPolicy`.
 
 ### 2. Manual Setup
 
@@ -432,6 +494,32 @@ temporarily while a valid CA bundle is configured.
 | `'"makeEn"'` | Case-sensitive column | `SELECT "makeEn" ...`         |
 | `"'KRW'"`    | Literal string value  | Returns `"KRW"` for every row |
 
+### Sale and Regular Price
+
+A shop that fills `sale_price` only while an item is on sale maps that column as the price and
+names the regular price as the fallback:
+
+```yaml
+resources:
+  inventory:
+    fields:
+      price: 'sale_price'
+    priceFallback: 'regular_price'
+```
+
+A sale price that is empty, `0` or negative means "not on sale", and the listing is published at
+`priceFallback`. The list, the detail, `minPrice`/`maxPrice`, sorting by price and `priceUnit`
+(which applies to both columns) all use that price. Text in the sale column that is not a number
+still withholds the listing. Sale start and end dates are not read: the sale price applies
+whenever it is set, so clear it when a sale ends, or publish a view that returns the current price.
+
+`npm run setup` preselects `sale_price` and asks about the fallback when the table also has a
+`regular_price`, `price`, `list_price`, `retail_price`, `unit_price` or `amount` column (in the
+same currency, for names such as `sale_price_sar`). If a `selling_price`, `current_price` or
+`final_price` column exists, or both `price` and `regular_price`, setup preselects the column
+that holds what is charged instead. A rerun keeps your answer; declining is saved as
+`priceFallback: false`.
+
 ### Prices Stored in Cents or Halalas
 
 Some schemas store money in the currency's smallest unit, for example `price_cents = 49900`
@@ -500,7 +588,7 @@ rather than comparing the Kasbly token against your status column.
 | Variable                      | Required | Description                                                                                                                                                  |
 | ----------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `DB_HOST`                     | Yes      | Database hostname                                                                                                                                            |
-| `CONNECTOR_CONTAINER_DB_HOST` | No       | Hostname used only inside the Docker connector container; setup writes `host.docker.internal` for bundled or none with a loopback database                   |
+| `CONNECTOR_CONTAINER_DB_HOST` | No       | Hostname used only inside the Docker connector container; setup writes `host.docker.internal` for a loopback database                                        |
 | `DB_NAME`                     | Yes      | Database name                                                                                                                                                |
 | `DB_USER`                     | Yes      | Database username                                                                                                                                            |
 | `DB_PASSWORD`                 | Yes      | Database password                                                                                                                                            |
@@ -667,6 +755,12 @@ internal address (`CONNECTOR_CADDY_IPV4`, default `172.30.0.2`), so rate limitin
 logging use the real client IP only for requests that Caddy forwarded. If you use a different
 proxy topology, replace that value with only the direct proxy IPs/CIDRs; do not use a broad
 network range and never trust forwarded headers for a directly exposed connector.
+
+With your own proxy on the same Linux host and the connector in Docker, that address is not
+`127.0.0.1`. Requests through the published port arrive from the Docker network's gateway: `.1` of
+`CONNECTOR_NETWORK_SUBNET`, `172.30.0.1` by default. Enter that address, or every request is logged
+and rate limited under it. The `ip` field in `logs/audit.log` shows which address the connector
+attributed to a request.
 
 ## Development
 

@@ -1,6 +1,12 @@
+import type { RelationThroughConfig } from '../config/config.types.js';
+
 export interface QueryCondition {
   column: string;
-  operator: '=' | '>' | '<' | '>=' | '<=' | 'ILIKE' | 'IN' | 'NOT IN';
+  /**
+   * `ANY ILIKE` is a filter over a list: `column` is a correlated SELECT that
+   * yields `value` rows, and any one of them may match.
+   */
+  operator: '=' | '>' | '<' | '>=' | '<=' | 'ILIKE' | 'ANY ILIKE' | 'IN' | 'NOT IN';
   value: string | number | string[];
   /** Optional group key — search conditions with the same group are OR'd, different groups are AND'd */
   _group?: string;
@@ -54,6 +60,11 @@ export interface SortOptions {
    */
   minorUnitCurrency?: string;
   /**
+   * Set with `numeric` when `column` is a sale price: the column whose amount
+   * orders the rows that are not on sale.
+   */
+  priceFallbackColumn?: string;
+  /**
    * Order a `text`/`varchar` column of ISO-8601 timestamps by the instant it
    * represents instead of its characters (`13:00+03:00` is 10:00 UTC, before
    * `11:30Z`). Rows that are not supported ISO text sort after those that are,
@@ -97,6 +108,8 @@ export interface RelationQuery {
   fields: Record<string, string>;
   filter?: string;
   orderBy?: SortOptions;
+  /** Set when `table` is a join table and `fields` come from the far table. */
+  through?: RelationThroughConfig;
 }
 
 export interface SearchableColumnsProbeQuery {

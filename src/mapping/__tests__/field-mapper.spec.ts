@@ -1597,3 +1597,88 @@ describe('priceUnit (#44262)', () => {
     expect(publish(' ', 'SAR', 'minor')).toBeNaN();
   });
 });
+
+describe('priceFallback (#44473)', () => {
+  const config: InventoryResourceConfig = {
+    table: 'products',
+    idColumn: 'id',
+    fields: { title: 'title', price: '"sale_price"', currency: "'SAR'" },
+    priceFallback: '"regular_price"',
+  };
+  const publish = (sale: unknown, regular: unknown, extra?: Partial<InventoryResourceConfig>) =>
+    mapRowToInventoryItem(
+      { id: '1', title: 'Pegasus 41', sale_price: sale, regular_price: regular },
+      { ...config, ...extra },
+      new Map(),
+    ).price;
+
+  it.each([
+    ['80', 80],
+    [null, 100],
+    ['  ', 100],
+    ['0.00', 100],
+    [0, 100],
+    [-1, 100],
+  ])('publishes a sale price of %j as %d', (sale, expected) => {
+    expect(publish(sale, '100')).toBe(expected);
+  });
+
+  it('withholds an unreadable sale price and a listing with no price at all', () => {
+    expect(publish('80 SAR', '100')).toBeNaN();
+    expect(publish(null, null)).toBeNaN();
+  });
+
+  it('converts either column from the smallest unit', () => {
+    expect(publish(null, 10000, { priceUnit: 'minor' })).toBe(100);
+    expect(publish(8000, 10000, { priceUnit: 'minor' })).toBe(80);
+  });
+
+  it('keeps the sale column as it is when declined', () => {
+    expect(publish(null, '100', { priceFallback: false })).toBeNaN();
+  });
+
+  it('selects the regular-price column', () => {
+    expect(getRequiredColumns(config)).toContain('"regular_price"');
+    expect(getRequiredColumns({ ...config, priceFallback: false })).not.toContain(false);
+  });
+});
+
+describe('lists through a join table (#44472)', () => {
+  const list = (publishAs: string) => ({
+    table: `product_${publishAs}`,
+    foreignKey: '"product_id"',
+    referenceKey: 'id',
+    fields: { [publishAs]: '"name"' },
+    flatten: publishAs,
+    publishAs,
+    through: { table: publishAs, column: '"far_id"', key: '"id"' },
+  });
+  const config: InventoryResourceConfig = {
+    ...baseConfig,
+    table: 'products',
+    relations: { categories: list('category'), tags: list('tags') },
+  };
+  const map = (categories: unknown[], tags: unknown[]) =>
+    mapRowToInventoryItem(
+      { id: 1, title: 'Runner', price: 10 },
+      config,
+      new Map<string, Map<string, Record<string, unknown>[]>>([
+        ['categories', new Map([['1', categories.map((category) => ({ category }))]])],
+        ['tags', new Map([['1', tags.map((value) => ({ tags: value }))]])],
+      ]),
+    );
+
+  it('fills category with the first name and publishes every name once', () => {
+    const item = map([null, 'Shoes', 'Sale', 'Shoes'], ['red']);
+
+    expect(item.category).toBe('Shoes');
+    expect(item.attributes).toEqual({ categories: ['Shoes', 'Sale'], tags: ['red'] });
+  });
+
+  it('leaves category as the row mapping set it for a listing with no rows', () => {
+    const item = map([], []);
+
+    expect(item.category).toBe(baseConfig.fields['category']?.replaceAll("'", '') ?? '');
+    expect(item.attributes).toEqual({ categories: [], tags: [] });
+  });
+});

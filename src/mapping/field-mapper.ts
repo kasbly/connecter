@@ -549,6 +549,25 @@ export function getStatusFilterPredicate(
   return sourceValues ? { kind: 'in', values: sourceValues } : { kind: 'none' };
 }
 
+/**
+ * The raw price of one row. With a `priceFallback`, a sale price that is empty,
+ * 0 or negative means "not on sale". Text that is not a number stays in place,
+ * so the listing is withheld instead of being quoted at the regular price.
+ */
+function resolveRawPrice(
+  row: Record<string, unknown>,
+  salePrice: unknown,
+  fallback: InventoryResourceConfig['priceFallback'],
+): unknown {
+  if (!fallback) return salePrice;
+  const notOnSale =
+    salePrice === null ||
+    salePrice === undefined ||
+    (typeof salePrice === 'string' && salePrice.trim() === '') ||
+    Number(salePrice) <= 0;
+  return notOnSale ? resolveColumnValue(row, fallback) : salePrice;
+}
+
 export function mapRowToInventoryItem(
   row: Record<string, unknown>,
   config: InventoryResourceConfig,
@@ -609,6 +628,23 @@ export function mapRowToInventoryItem(
         const name = relationConfig.publishAs ?? relationName;
         if (name === 'category') category = value;
         else attributes[name] = value;
+      } else if (relationConfig.through && relationConfig.flatten) {
+        const values = [
+          ...new Set(
+            relRows
+              .map((r) => flattenRelationValue(r[relationConfig.flatten!]))
+              .filter((v): v is string => v !== undefined),
+          ),
+        ];
+        const name = relationConfig.publishAs ?? relationName;
+        if (name === 'category') {
+          // Rows arrive in the join table's order, then by name, so the first
+          // is the same on every request. All of them stay in `categories`.
+          category = values[0] ?? category;
+          attributes['categories'] ??= values;
+        } else {
+          attributes[name] = values;
+        }
       } else if (relationConfig.flatten) {
         // `publishAs` (when set by the wizard) is the semantic name AI card
         // templates expect (e.g. `features`); the map key itself stays the
@@ -652,7 +688,7 @@ export function mapRowToInventoryItem(
   }
 
   const currency = toMappedString(fields['currency']);
-  const price = toFinitePrice(fields['price']);
+  const price = toFinitePrice(resolveRawPrice(row, fields['price'], config.priceFallback));
 
   return {
     externalId,
@@ -875,6 +911,10 @@ export function getRequiredColumns(config: InventoryResourceConfig): string[] {
     // Skip literal values like "'KRW'"
     if (/^'.*'$/.test(columnExpr.trim())) continue;
     columns.add(columnExpr);
+  }
+
+  if (config.priceFallback) {
+    columns.add(config.priceFallback);
   }
 
   // Attribute columns

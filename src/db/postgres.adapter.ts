@@ -20,7 +20,12 @@ import {
   statusValueCaseFoldSql,
 } from '../mapping/field-mapper.js';
 import { isoTextInstantExpression, isTextColumnExpression } from '../mapping/instant-text.js';
-import { safeNumericRangeExpression, wholePriceExpression } from '../mapping/numeric-range.js';
+import { throughRelationSource } from '../mapping/through-relation.js';
+import {
+  fallbackPriceExpression,
+  safeNumericRangeExpression,
+  wholePriceExpression,
+} from '../mapping/numeric-range.js';
 
 const parseTimestampInProcessTimeZone = pg.types.getTypeParser(
   pg.types.builtins.TIMESTAMP,
@@ -112,13 +117,20 @@ export function buildOrderByClause(sort: SortOptions): string {
   const direction = sort.direction === 'asc' ? 'ASC' : 'DESC';
   // The column was validated above; the numeric wrapper only adds a fixed CASE.
   let orderExpression = sort.numeric ? safeNumericRangeExpression(sort.column) : sort.column;
+  const fallback = sort.priceFallbackColumn;
+  if (fallback !== undefined) {
+    if (!isSafeOrderByColumn(fallback)) {
+      throw new Error(`Refusing to sort by unsafe column expression: ${JSON.stringify(fallback)}`);
+    }
+    orderExpression = fallbackPriceExpression(sort.column, fallback);
+  }
   const currency = sort.minorUnitCurrency;
   if (currency !== undefined) {
     // A quoted literal is only looked up, never interpolated.
     if (!/^'.+'$/.test(currency.trim()) && !isSafeOrderByColumn(currency)) {
       throw new Error(`Refusing to sort by unsafe column expression: ${JSON.stringify(currency)}`);
     }
-    orderExpression = wholePriceExpression(sort.column, currency);
+    orderExpression = wholePriceExpression(sort.column, currency, fallback);
   }
   let clause = `${escapeRawFragmentPlaceholders(orderExpression)} ${direction} NULLS LAST`;
   if (sort.isoTextInstant && !sort.numeric) {
@@ -426,6 +438,14 @@ export class PostgresAdapter implements DatabaseAdapter {
         );
         continue;
       }
+      if (condition.operator === 'ANY ILIKE') {
+        queryBuilder = queryBuilder.whereRaw(
+          `EXISTS (SELECT 1 FROM (${escapeRawFragmentPlaceholders(condition.column)}) AS "__kasbly_any" ` +
+            `WHERE "__kasbly_any".value ILIKE ? ESCAPE '\\')`,
+          [escapeLikePattern(condition.value)],
+        );
+        continue;
+      }
       // String `=` is exact-but-case-insensitive (ILIKE with no wildcards), so
       // filter.color=white matches a catalogue value stored as 'White' (#25604).
       // Numeric `=` stays a bound equality because its value is a JS number.
@@ -621,11 +641,32 @@ export class PostgresAdapter implements DatabaseAdapter {
     // literal `?` (e.g. a jsonb key-exists operator) so it survives knex's
     // positional-binding rewrite instead of desyncing it (see
     // escapeRawFragmentPlaceholders).
-    const escapedFilter = query.filter ? escapeRawFragmentPlaceholders(query.filter) : undefined;
+    // A join table's filter is applied inside the joined source.
+    const escapedFilter =
+      query.filter && !query.through ? escapeRawFragmentPlaceholders(query.filter) : undefined;
+    const source = query.through
+      ? `${escapeRawFragmentPlaceholders(
+          throughRelationSource({
+            schema: query.schema ?? 'public',
+            table: query.table,
+            foreignKey: query.foreignKey,
+            fields: Object.values(query.fields),
+            through: query.through,
+            orderColumn: query.orderBy?.column,
+            filter: query.filter,
+          }),
+        )} AS "__kasbly_through"`
+      : qualifiedTable(query.schema, query.table);
 
     let orderBy: string;
     if (query.orderBy) {
       orderBy = buildOrderByClause(query.orderBy);
+      // Join rows often tie or leave the position NULL; the published value
+      // keeps the first one the same between requests.
+      const [value] = Object.values(query.fields);
+      if (query.through && value) {
+        orderBy += `, (${escapeRawFragmentPlaceholders(value)})::text ASC NULLS LAST`;
+      }
     } else {
       const [firstField] = Object.values(query.fields);
       const fallbackSorts: SortOptions[] = [
@@ -650,7 +691,7 @@ export class PostgresAdapter implements DatabaseAdapter {
     // so PostgreSQL validates the relation table, fields, foreign key, filter,
     // and orderBy column.
     if (query.parentIds.length === 0) {
-      let sql = `SELECT ${selectParts.join(', ')} FROM ${qualifiedTable(query.schema, query.table)} WHERE FALSE`;
+      let sql = `SELECT ${selectParts.join(', ')} FROM ${source} WHERE FALSE`;
       if (escapedFilter) {
         sql += ` AND (${escapedFilter})`;
       }
@@ -668,7 +709,7 @@ export class PostgresAdapter implements DatabaseAdapter {
         .map(quoteAlias)
         .join(', ')} FROM (SELECT ${selectParts.join(', ')}, ` +
       `ROW_NUMBER() OVER (PARTITION BY ${fkExpression} ORDER BY ${orderBy}) as "__rn" ` +
-      `FROM ${qualifiedTable(query.schema, query.table)} WHERE ${fkExpression} IN (${placeholders})` +
+      `FROM ${source} WHERE ${fkExpression} IN (${placeholders})` +
       `${escapedFilter ? ` AND (${escapedFilter})` : ''}) AS "__bounded" ` +
       `WHERE "__rn" <= ${RELATION_ROWS_PER_PARENT_LIMIT} ORDER BY "__fk", "__rn"`;
 

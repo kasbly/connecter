@@ -7,6 +7,7 @@ import { introspectDatabase } from '../introspect.js';
 import {
   assignAttributeKeys,
   suggestFieldMappings,
+  suggestPriceFallback,
   suggestIdColumn,
   suggestUpdatedAtColumn,
   suggestPublishedColumn,
@@ -14,6 +15,12 @@ import {
   suggestSoftDeleteColumn,
   suggestRelations,
   suggestLookups,
+  suggestJoins,
+  statusIdColumns,
+  findStatusLookup,
+  statusFromName,
+  statusFromFlag,
+  suggestSoldColumn,
   suggestSearchableColumns,
   getSearchableColumnDefault,
   getInStockFilterDefault,
@@ -27,6 +34,7 @@ import {
   isMinorUnitColumnName,
 } from '../suggest.js';
 import type { IntrospectedColumn, IntrospectedTable, ForeignKeyInfo } from '../introspect.js';
+import { pickImageUrlColumn } from '../relation-columns.js';
 
 function col(name: string, type = 'text', isPrimaryKey = false): IntrospectedColumn {
   return { name, type, nullable: true, isPrimaryKey };
@@ -920,6 +928,113 @@ describe('suggestLookups (#44260)', () => {
   });
 });
 
+describe('status lookup tables (#44474)', () => {
+  const table = (name: string, columns: [string, string][]): IntrospectedTable => ({
+    name,
+    kind: 'table',
+    rowCount: 3,
+    columns: columns.map(([column, type]) => ({
+      name: column,
+      type,
+      nullable: true,
+      isPrimaryKey: column === 'id',
+    })),
+  });
+  const fk = (fromColumn: string, toTable: string, constraintName = fromColumn) => ({
+    constraintName,
+    fromTable: 'products',
+    fromColumn,
+    toTable,
+    toColumn: 'id',
+  });
+  const named = (name: string, nameColumn: string) =>
+    table(name, [
+      ['id', 'integer'],
+      [nameColumn, 'text'],
+    ]);
+
+  it('finds id columns named like a status, a place-like state last', () => {
+    const products = table('products', [
+      ['state_id', 'integer'],
+      ['listing_status_id', 'integer'],
+      ['statusId', 'integer'],
+      ['status', 'text'],
+      ['brand_id', 'integer'],
+    ]);
+
+    expect(statusIdColumns(products.columns)).toEqual([
+      'statusId',
+      'listing_status_id',
+      'state_id',
+    ]);
+  });
+
+  it.each(['name', 'status_name', 'status', 'label'])(
+    'reads the %s column of the table the key points at',
+    (nameColumn) => {
+      expect(
+        findStatusLookup(
+          'products',
+          'status_id',
+          [named('statuses', nameColumn)],
+          [fk('status_id', 'statuses')],
+        ),
+      ).toEqual({ table: 'statuses', keyColumn: 'id', nameColumn });
+    },
+  );
+
+  it('ignores composite keys, self references and tables without a name', () => {
+    const tables = [named('statuses', 'name'), named('flags', 'value')];
+    const find = (fks: ForeignKeyInfo[]) => findStatusLookup('products', 'status_id', tables, fks);
+
+    expect(find([])).toBeUndefined();
+    expect(
+      find([fk('status_id', 'statuses', 'both'), fk('tenant_id', 'statuses', 'both')]),
+    ).toBeUndefined();
+    expect(find([fk('status_id', 'products')])).toBeUndefined();
+    expect(find([fk('status_id', 'flags')])).toBeUndefined();
+  });
+
+  it('reads common status names and leaves the rest to the merchant', () => {
+    expect(
+      ['Available', ' for_sale ', 'In-Stock', 'SOLD OUT', 'Draft', 'On hold'].map(statusFromName),
+    ).toEqual(['ACTIVE', 'ACTIVE', 'ACTIVE', 'SOLD', 'DRAFT', 'RESERVED']);
+    expect(statusFromName('Unavailable')).toBeUndefined();
+    expect(statusFromName('California')).toBeUndefined();
+  });
+});
+
+describe('yes/no status columns (#44475)', () => {
+  it.each([
+    ['is_sold', 'SOLD', 'ACTIVE'],
+    ['sold', 'SOLD', 'ACTIVE'],
+    ['isSoldOut', 'SOLD', 'ACTIVE'],
+    ['is_archived', 'DRAFT', 'ACTIVE'],
+    ['disabled', 'DRAFT', 'ACTIVE'],
+    ['hidden', 'DRAFT', 'ACTIVE'],
+    ['in_stock', 'ACTIVE', 'SOLD'],
+    ['is_published', 'ACTIVE', 'SOLD'],
+  ])('reads %s as true = %s, false = %s', (column, yes, no) => {
+    expect([statusFromFlag(column, 'true'), statusFromFlag(column, 'false')]).toEqual([yes, no]);
+  });
+
+  it('guesses nothing from another column name or another value', () => {
+    for (const column of ['flag', 'status', 'unsold', 'not_sold', 'sold_individually']) {
+      expect(statusFromFlag(column, 'true')).toBeUndefined();
+      expect(statusFromFlag(column, 'false')).toBeUndefined();
+    }
+    expect(statusFromFlag('is_sold', '')).toBeUndefined();
+  });
+
+  it('suggests only a yes/no sold column', () => {
+    expect(suggestSoldColumn([col('id'), col('is_sold', 'boolean')])).toBe('is_sold');
+    expect(suggestSoldColumn([col('sold', 'bool')])).toBe('sold');
+    expect(
+      suggestSoldColumn([col('sold', 'integer'), col('is_hidden', 'boolean')]),
+    ).toBeUndefined();
+  });
+});
+
 describe('suggestJoinColumn', () => {
   it('matches <table>_id on a plural inventory table', () => {
     expect(
@@ -1562,4 +1677,197 @@ describe('isMinorUnitColumnName (#44262)', () => {
       expect(isMinorUnitColumnName(name)).toBe(false);
     },
   );
+});
+
+describe('a sale price beside a regular price (#44473)', () => {
+  const suggestedPrice = (names: string[]) =>
+    suggestFieldMappings(names.map((name) => col(name, 'numeric'))).find(
+      (suggestion) => suggestion.suggestedMapping === 'price',
+    )?.columnName;
+
+  it.each([
+    [['regular_price', 'sale_price'], 'sale_price', 'regular_price'],
+    [['price', 'sale_price'], 'sale_price', 'price'],
+    [['list_price', 'salePrice'], 'salePrice', 'list_price'],
+    [['amount', 'sale_price'], 'sale_price', 'amount'],
+    [['regular_price_sar', 'sale_price_sar'], 'sale_price_sar', 'regular_price_sar'],
+    [['price', 'price_sar', 'sale_price'], 'sale_price', 'price'],
+  ])('preselects the sale column of %s, whatever the order', (names, sale, regular) => {
+    expect(suggestedPrice(names)).toBe(sale);
+    expect(suggestedPrice([...names].reverse())).toBe(sale);
+    expect(
+      suggestPriceFallback(
+        names.map((name) => col(name, 'numeric')),
+        sale,
+      ),
+    ).toBe(regular);
+  });
+
+  it.each([
+    [['price', 'regular_price', 'sale_price'], 'price'],
+    [['regular_price', 'sale_price', 'final_price'], 'final_price'],
+    [['sale_price', 'selling_price'], 'selling_price'],
+    [['price', 'sale_price_sar', 'regular_price_sar'], 'price'],
+  ])('preselects what is charged in %s, whatever the order', (names, charged) => {
+    expect(suggestedPrice(names)).toBe(charged);
+    expect(suggestedPrice([...names].reverse())).toBe(charged);
+  });
+
+  it('offers no fallback without a regular price in the same currency', () => {
+    const columns = [col('cost', 'numeric'), col('price_usd', 'numeric'), col('price', 'boolean')];
+    expect(suggestPriceFallback(columns, 'sale_price')).toBeUndefined();
+    expect(suggestPriceFallback(columns, 'sale_price_sar')).toBeUndefined();
+    expect(suggestPriceFallback(columns, 'price_usd')).toBeUndefined();
+    expect(suggestedPrice(['sale_price', 'cost'])).toBe('sale_price');
+  });
+});
+
+describe('suggestJoins (#44472)', () => {
+  const column = (name: string, type = 'text'): IntrospectedColumn => ({
+    name,
+    type,
+    nullable: true,
+    isPrimaryKey: name === 'id',
+  });
+  const table = (name: string, ...columns: string[]): IntrospectedTable => ({
+    name,
+    kind: 'table',
+    rowCount: 1,
+    columns: columns.map((spec) => {
+      const [columnName, type] = spec.split(':');
+      return column(columnName!, type ?? (/(^id|_id)$/.test(columnName!) ? 'integer' : 'text'));
+    }),
+  });
+  const fk = (from: string, to: string, constraintName?: string): ForeignKeyInfo => {
+    const [fromTable, fromColumn] = from.split('.');
+    return {
+      constraintName: constraintName ?? from,
+      fromTable: fromTable!,
+      fromColumn: fromColumn!,
+      toTable: to,
+      toColumn: 'id',
+    };
+  };
+  const link = (name: string, farColumn: string, farTable: string) => [
+    fk(`${name}.product_id`, 'products'),
+    fk(`${name}.${farColumn}`, farTable),
+  ];
+  const suggest = (tables: IntrospectedTable[], foreignKeys: ForeignKeyInfo[]) =>
+    suggestJoins(
+      'products',
+      [table('products', 'id', 'title'), ...tables],
+      foreignKeys,
+      pickImageUrlColumn,
+    );
+
+  it('offers category names, tag names and photos through their join tables', () => {
+    const { joins, unsupported } = suggest(
+      [
+        table('categories', 'id', 'name', 'image_url'),
+        table('tags', 'id', 'name'),
+        table('media', 'id', 'url', 'name'),
+        table('product_categories', 'product_id', 'category_id', 'position:integer', 'is_primary'),
+        table('product_tags', 'id', 'product_id', 'tag_id', 'created_at:timestamp with time zone'),
+        table('product_media', 'product_id', 'media_id', 'position:integer', 'is_primary'),
+      ],
+      [
+        ...link('product_categories', 'category_id', 'categories'),
+        ...link('product_tags', 'tag_id', 'tags'),
+        ...link('product_media', 'media_id', 'media'),
+      ],
+    );
+
+    expect(unsupported).toEqual([]);
+    expect(joins).toEqual([
+      {
+        table: 'product_categories',
+        foreignKeyColumn: 'product_id',
+        toColumn: 'id',
+        farTable: 'categories',
+        farColumn: 'category_id',
+        farKeyColumn: 'id',
+        kind: 'names',
+        valueColumn: 'name',
+        publishAs: 'category',
+        orderBy: { column: 'is_primary', direction: 'desc' },
+        recommended: true,
+        linkOnly: true,
+      },
+      expect.objectContaining({ table: 'product_tags', publishAs: 'tags', recommended: true }),
+      expect.objectContaining({
+        table: 'product_media',
+        kind: 'images',
+        valueColumn: 'url',
+        orderBy: { column: 'position', direction: 'asc' },
+        recommended: true,
+      }),
+    ]);
+  });
+
+  it('defaults other far tables to No and ignores a tenant key', () => {
+    const { joins } = suggest(
+      [
+        table('users', 'id', 'name'),
+        table('tenants', 'id', 'name'),
+        table('wishlists', 'product_id', 'user_id', 'tenant_id'),
+      ],
+      [...link('wishlists', 'user_id', 'users'), fk('wishlists.tenant_id', 'tenants')],
+    );
+
+    expect(joins).toEqual([
+      expect.objectContaining({ farTable: 'users', publishAs: 'users', recommended: false }),
+    ]);
+  });
+
+  it('says why a join table cannot be published', () => {
+    const { joins, unsupported } = suggest(
+      [
+        table('files', 'id', 'path'),
+        table('media', 'id', 'url', 'type'),
+        table('tags', 'id', 'name'),
+        table('users', 'id', 'name'),
+        table('product_files', 'product_id', 'file_id'),
+        table('product_media', 'product_id', 'media_id'),
+        table('product_tags', 'product_id', 'tag_id', 'user_id'),
+        table('product_tag_pairs', 'product_id', 'tag_id', 'tag_locale'),
+      ],
+      [
+        ...link('product_files', 'file_id', 'files'),
+        ...link('product_media', 'media_id', 'media'),
+        ...link('product_tags', 'tag_id', 'tags'),
+        fk('product_tags.user_id', 'users'),
+        fk('product_tag_pairs.product_id', 'products'),
+        fk('product_tag_pairs.tag_id', 'tags', 'pair'),
+        fk('product_tag_pairs.tag_locale', 'tags', 'pair'),
+      ],
+    );
+
+    expect(joins).toEqual([]);
+    expect(unsupported.map(({ table: name, reason }) => [name, reason])).toEqual([
+      ['product_files', 'files has no name column or photo URL column'],
+      ['product_media', expect.stringContaining('its "type" column')],
+      ['product_tags', 'it links to more than one other table'],
+      ['product_tag_pairs', 'its foreign key spans more than one column'],
+    ]);
+  });
+
+  it('leaves tables with their own data as ordinary child tables', () => {
+    const { joins, unsupported } = suggest(
+      [
+        table('orders', 'id', 'reference'),
+        table('users', 'id', 'name'),
+        table('order_items', 'id', 'product_id', 'order_id', 'quantity:integer'),
+        table('reviews', 'id', 'product_id', 'user_id', 'body'),
+        table('images', 'id', 'product_id', 'url'),
+      ],
+      [
+        ...link('order_items', 'order_id', 'orders'),
+        ...link('reviews', 'user_id', 'users'),
+        fk('images.product_id', 'products'),
+      ],
+    );
+
+    expect(joins).toEqual([]);
+    expect(unsupported).toEqual([]);
+  });
 });

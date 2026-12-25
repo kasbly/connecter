@@ -16,7 +16,6 @@ import { loadConfig, parseConnectorConfig } from '../config/config.loader.js';
 import type {
   AuthKeyConfig,
   ConnectorConfig,
-  PriceUnit,
   RelationConfig,
   UnknownStatusPolicy,
 } from '../config/config.types.js';
@@ -43,6 +42,7 @@ import {
   suggestSoftDeleteColumn,
   suggestRelations,
   suggestLookups,
+  suggestJoins,
   suggestSearchableColumns,
   suggestFilterableColumns,
   suggestImageTypeColumn,
@@ -56,13 +56,16 @@ import {
   splitTopLevelAndClauses,
   wrapCustomFilterClause,
   getSearchableColumnDefault,
+  findStatusLookup,
+  statusFromName,
+  statusFromFlag,
+  suggestSoldColumn,
   postgresIdentifierLookup,
   isAttributeEligibleColumn,
   isTemporalColumn,
   isTagListColumn,
   assignAttributeKeys,
   isListingUrlColumn,
-  isMinorUnitColumnName,
   type FilterableColumnSuggestion,
   type RelationSuggestion,
 } from './suggest.js';
@@ -73,8 +76,15 @@ import {
   pickImageUrlColumn,
   readSavedRelation,
 } from './relation-columns.js';
-import { collectLookups, formatLeftOutIdColumns } from './lookups.js';
+import {
+  collectLookups,
+  formatLeftOutIdColumns,
+  readStatusNames,
+  suggestStatusLookup,
+} from './lookups.js';
+import { collectJoins, throughColumnsExist } from './joins.js';
 import { collectPublicUrls, formatPhotoAddressPreview } from './public-urls.js';
+import { collectPriceSettings, type PriceSettings } from './price-settings.js';
 import {
   normalizeStatusValue,
   toStatusValueToken,
@@ -148,6 +158,8 @@ interface MappingColumn {
   udtName?: string;
   isEnum?: boolean;
   isPrimaryKey?: boolean;
+  /** A status-named key into a table of status names; any key type can hold it. */
+  isStatusLookup?: boolean;
 }
 
 function isListingIdLikeColumn(column: string | MappingColumn): boolean {
@@ -182,7 +194,8 @@ function isCompatibleFieldColumn(field: FieldMappingTarget, column: MappingColum
     // Integer status codes are common in older catalogues too.
     return (
       /(char|text|xml|enum|smallint|integer|boolean|bool)/.test(normalizedType) ||
-      column.isEnum === true
+      column.isEnum === true ||
+      column.isStatusLookup === true
     );
   }
 
@@ -209,19 +222,23 @@ export const STATUS_VALUE_SCAN_LIMIT = 5_000;
 
 /**
  * Default answer for a status-value prompt: the Kasbly status the value is already
- * mapped to, else the status whose name matches the value case-insensitively, else
- * "leave unmapped". Never falls through to the first choice (ACTIVE), which would
- * silently make sold/reserved rows sellable on Enter.
+ * mapped to, else the status its lookup `name`, its yes/no `column` name or its
+ * own spelling says, else "leave unmapped". Never falls through to the first
+ * choice (ACTIVE), which would silently make sold/reserved rows sellable on Enter.
  */
 export function getStatusValueDefault(
   value: string,
   existingStatusValues?: StatusValuesConfig,
+  name?: string,
+  column?: string,
 ): InventoryStatus | typeof UNMAPPED_FIELD_VALUE {
   for (const status of INVENTORY_STATUSES) {
     if (existingStatusValues?.[status]?.includes(value)) return status;
   }
-  if (value.toLowerCase() === 'true') return 'ACTIVE';
-  if (value.toLowerCase() === 'false') return 'SOLD';
+  const fromLookup = name === undefined ? undefined : statusFromName(name);
+  if (fromLookup) return fromLookup;
+  const fromFlag = column === undefined ? undefined : statusFromFlag(column, value);
+  if (fromFlag) return fromFlag;
   const byName = INVENTORY_STATUSES.find((status) => status.toLowerCase() === value.toLowerCase());
   return byName ?? UNMAPPED_FIELD_VALUE;
 }
@@ -261,6 +278,7 @@ async function collectStatusValues(
   idColumn: string,
   updatedAtColumn: string | null | undefined,
   existingStatusValues?: StatusValuesConfig,
+  names?: ReadonlyMap<string, string>,
 ): Promise<StatusValuesConfig> {
   // Without an explicit ORDER BY, Postgres serves the bounded scan below in
   // physical heap order, which skews toward old/never-updated rows and can miss
@@ -321,9 +339,13 @@ async function collectStatusValues(
   const label = (value: string) => (value === '' ? 'blank' : `"${value}"`);
 
   for (const value of presentedValues) {
+    const name = names?.get(value);
+    // A yes/no value means nothing without its column: `is_sold = true`.
     let status = await askStatus(
-      `Which Kasbly status matches ${label(value)}?`,
-      getStatusValueDefault(value, existingStatusValues),
+      /^(true|false)$/i.test(value) && !name
+        ? `${column} = ${value}: which Kasbly status is that?`
+        : `Which Kasbly status matches ${label(value)}${name ? ` (${name})` : ''}?`,
+      getStatusValueDefault(value, existingStatusValues, name, column),
     );
     if (status === UNMAPPED_FIELD_VALUE) continue;
 
@@ -773,8 +795,13 @@ async function collectTrustedProxies(
     return { topology, trustedProxies: composeNetwork.caddyIpv4, composeNetwork };
   }
 
+  // Through Docker's published port on Linux, a proxy on this host reaches the
+  // connector from the Compose network's gateway, not from 127.0.0.1.
+  const dockerGateway = proposedNetwork.subnet.replace(/0\/24$/, '1');
   const proxies = await input({
-    message: 'Trusted proxy IPs/CIDRs (comma-separated):',
+    message:
+      'Trusted proxy IPs/CIDRs (comma-separated; if the proxy is on this Linux host and ' +
+      `the connector runs in Docker, enter ${dockerGateway}, not 127.0.0.1):`,
     default: bundledProxy ? undefined : existing,
     validate: (value) =>
       value.trim() ? true : 'Enter the direct proxy IPs/CIDRs, or choose "None" instead.',
@@ -856,7 +883,9 @@ async function collectConfiguredRelation(options: {
       `\nNote: ${suggestion.table} has no eligible columns to expose. ` +
         (hasBinaryColumn
           ? 'A blob/binary column cannot become images[] or a relation attribute.'
-          : 'No text column there looks like an image URL or path.'),
+          : relationType === 'images'
+            ? 'No text column there looks like an image URL or path.'
+            : 'To publish values from a table it links to, expose them through a view.'),
     );
     return undefined;
   }
@@ -1372,7 +1401,7 @@ export async function runWizard(): Promise<void> {
 
   // Values held in their own tables (`products.brand_id` -> `brands.name`).
   // Asked first: an accepted category lookup answers the category question.
-  const { lookups, skippedLookups, askedLookupRelations } = await collectLookups({
+  const { lookups, skippedLookups, askedLookupRelations, offeredColumns } = await collectLookups({
     suggestions: suggestLookups(selectedTableName, idColumn, result.tables, result.foreignKeys),
     existingInventory: sameTable ? existingInventory : undefined,
     selectedSchema,
@@ -1380,23 +1409,60 @@ export async function runWizard(): Promise<void> {
     fieldSuggestions: suggestions,
     quote: quoteIfNeeded,
   });
-  const lookupNames = new Set(
-    Object.entries(lookups).map(([name, relation]) => relation.publishAs ?? name),
-  );
+  const joins = await collectJoins({
+    suggestions: suggestJoins(
+      selectedTableName,
+      result.tables,
+      result.foreignKeys,
+      pickImageUrlColumn,
+    ),
+    existingInventory: sameTable ? existingInventory : undefined,
+    selectedSchema,
+    listingTable: selectedTable,
+    tables: result.tables,
+    takenNames: [
+      ...Object.entries(lookups).map(([name, relation]) => relation.publishAs ?? name),
+      ...suggestions.map((suggestion) => suggestion.suggestedMapping),
+      ...allColumnNames,
+      ...(sameTable && existingInventory.fields.category !== undefined ? ['category'] : []),
+      ...(sameTable ? Object.keys(existingInventory.attributes ?? {}) : []),
+    ],
+    quote: quoteIfNeeded,
+  });
+  // Keys a lookup or a list through a join table publishes, so nothing else may.
+  const lookupNames = new Set([
+    ...Object.entries(lookups).map(([name, relation]) => relation.publishAs ?? name),
+    ...joins.names,
+  ]);
+
+  // A status held in its own table (`products.status_id` -> `statuses.name`).
+  const statusLookup = await suggestStatusLookup({
+    db,
+    schema: selectedSchema,
+    tableName: selectedTableName,
+    columns: selectedTable.columns,
+    tables: result.tables,
+    foreignKeys: result.foreignKeys,
+    quote: quoteIfNeeded,
+  });
 
   const fieldMappings: Partial<Record<FieldMappingTarget, string>> = {};
   let statusValues: StatusValuesConfig | undefined;
   let unknownStatusPolicy: UnknownStatusPolicy | undefined;
-  let priceUnit: PriceUnit | undefined;
+  let priceSettings: PriceSettings = {};
   // A lookup's key column is published through the lookup, not as an id value.
   const mappedColumnNames = new Set(
     Object.values(lookups).map((relation) => unquoteIdentifier(relation.referenceKey)),
   );
   for (const field of FIELD_MAPPING_TARGETS) {
     if (lookupNames.has(field)) continue;
-    const suggestedColumn = suggestions.find(
-      (suggestion) => suggestion.mappingType === 'field' && suggestion.suggestedMapping === field,
-    )?.columnName;
+    const suggestedColumn =
+      suggestions.find(
+        (suggestion) => suggestion.mappingType === 'field' && suggestion.suggestedMapping === field,
+      )?.columnName ??
+      (field === 'status'
+        ? (statusLookup.suggestedColumn ?? suggestSoldColumn(selectedTable.columns))
+        : undefined);
     const existingMapping = existingInventory?.fields[field];
     const existingSelection = getExistingMappingSelection(existingMapping, allColumnNames);
     // Missing fields.images on a same-table rerun is the saved "Do not map"
@@ -1406,7 +1472,10 @@ export async function runWizard(): Promise<void> {
       field === 'images' && sameTable && existingSelection === undefined && !existingMapping;
     const prompt = getFieldMappingPrompt(
       field,
-      selectedTable.columns,
+      selectedTable.columns.map((column) => ({
+        ...column,
+        isStatusLookup: statusLookup.lookupColumns.has(column.name),
+      })),
       keepSavedImageSkip ? undefined : (existingSelection ?? suggestedColumn),
       !existingSelection && existingMapping?.startsWith("'") === true,
     );
@@ -1455,21 +1524,16 @@ export async function runWizard(): Promise<void> {
     fieldMappings[field] = quoteIfNeeded(selectedValue);
     mappedColumnNames.add(selectedValue);
     if (field === 'price') {
-      // A saved answer (also one added by hand) stays with the column it described.
-      const savedUnit =
-        sameTable && getExistingMappingSelection(existingMapping, [selectedValue]) === selectedValue
-          ? existingInventory.priceUnit
-          : undefined;
-      priceUnit = isMinorUnitColumnName(selectedValue)
-        ? await select<PriceUnit>({
-            message: `Does ${selectedValue} hold whole currency or the smallest unit (cents, halalas, fils)?`,
-            choices: [
-              { name: 'Smallest unit: 49900 means 499 SAR, or 49.900 KWD', value: 'minor' },
-              { name: 'Whole currency: 49900 means 49900', value: 'whole' },
-            ],
-            default: savedUnit ?? 'minor',
-          })
-        : savedUnit;
+      // A saved answer stays with the column it described.
+      const samePriceColumn =
+        sameTable &&
+        getExistingMappingSelection(existingMapping, [selectedValue]) === selectedValue;
+      priceSettings = await collectPriceSettings({
+        columns: selectedTable.columns,
+        priceColumn: selectedValue,
+        saved: samePriceColumn ? existingInventory : undefined,
+        quote: quoteIfNeeded,
+      });
     }
     if (field === 'status') {
       const sameStatusColumn =
@@ -1478,6 +1542,12 @@ export async function runWizard(): Promise<void> {
         (existingInventory.schema ?? selectedSchema) === selectedSchema &&
         getExistingMappingSelection(existingInventory.fields.status, [selectedValue]) ===
           selectedValue;
+      const lookup = findStatusLookup(
+        selectedTableName,
+        selectedValue,
+        result.tables,
+        result.foreignKeys,
+      );
       const collected = await collectStatusValues(
         db,
         selectedSchema,
@@ -1486,6 +1556,7 @@ export async function runWizard(): Promise<void> {
         idColumn,
         updatedAtColumn,
         sameStatusColumn ? existingInventory.statusValues : undefined,
+        lookup && (await readStatusNames(db, selectedSchema, lookup, quoteIfNeeded)),
       );
       // A present empty block records the choice to leave every value unmapped.
       // Omitting it restores the English defaults when the config is loaded.
@@ -1863,8 +1934,11 @@ export async function runWizard(): Promise<void> {
     result.tables,
     result.foreignKeys,
   );
-  const relations: Record<string, RelationConfig> = { ...lookups };
-  const askedRelationNames = new Set<string>(askedLookupRelations);
+  const relations: Record<string, RelationConfig> = { ...lookups, ...joins.relations };
+  const askedRelationNames = new Set<string>([
+    ...askedLookupRelations,
+    ...joins.askedRelationNames,
+  ]);
   const carriedRelations = new Map<string, RelationConfig>();
   const extraSchemaTables = new Map<string, IntrospectedTable[] | null>();
   for (const [name, relation] of Object.entries(existingInventory?.relations ?? {})) {
@@ -1881,15 +1955,23 @@ export async function runWizard(): Promise<void> {
       continue;
     }
     const relTable = relTables.find((table) => table.name === relation.table);
-    if (
-      !relTable ||
-      !carriedColumnStillApplies(relation.referenceKey, sameTable, selectedTable.columns) ||
-      ![
-        relation.foreignKey,
-        ...Object.values(relation.fields),
-        ...(relation.orderBy ? [relation.orderBy.column] : []),
-      ].every((column) => carriedColumnStillApplies(column, sameTable, relTable.columns))
-    ) {
+    const columnsStillApply = relation.through
+      ? sameTable &&
+        relTable !== undefined &&
+        throughColumnsExist(
+          relation,
+          selectedTable.columns,
+          relTable,
+          relTables.find((table) => table.name === relation.through!.table),
+        )
+      : relTable !== undefined &&
+        carriedColumnStillApplies(relation.referenceKey, sameTable, selectedTable.columns) &&
+        [
+          relation.foreignKey,
+          ...Object.values(relation.fields),
+          ...(relation.orderBy ? [relation.orderBy.column] : []),
+        ].every((column) => carriedColumnStillApplies(column, sameTable, relTable.columns));
+    if (!columnsStillApply) {
       droppedStaleMappings.push(
         relTable
           ? `relations.${name}`
@@ -1904,6 +1986,7 @@ export async function runWizard(): Promise<void> {
   const getUsedPublishedNames = (existingName?: string) =>
     new Set([
       ...Object.keys(attributes),
+      ...joins.names,
       ...Object.entries(relations)
         .filter(([, relation]) => !relation.imageUrlField)
         .map(([name, relation]) => relation.publishAs ?? name),
@@ -1913,11 +1996,13 @@ export async function runWizard(): Promise<void> {
             name !== existingName &&
             !askedRelationNames.has(name) &&
             !relation.imageUrlField &&
-            !relationSuggestions.some(
-              (suggestion) =>
-                suggestion.table === relation.table &&
-                suggestion.foreignKeyColumn === unquoteIdentifier(relation.foreignKey),
-            ),
+            // A join table relation is never re-asked as a child table below.
+            (relation.through !== undefined ||
+              !relationSuggestions.some(
+                (suggestion) =>
+                  suggestion.table === relation.table &&
+                  suggestion.foreignKeyColumn === unquoteIdentifier(relation.foreignKey),
+              )),
         )
         .map(([name, relation]) => relation.publishAs ?? name),
     ]);
@@ -1928,13 +2013,14 @@ export async function runWizard(): Promise<void> {
   const findExistingRelation = (table: string, foreignKey: string, relationSchema: string) =>
     Object.entries(sameTable ? (existingInventory.relations ?? {}) : {}).find(
       ([, relation]) =>
+        !relation.through &&
         (relation.schema ?? selectedSchema) === relationSchema &&
         relation.table === table &&
         unquoteIdentifier(relation.foreignKey) === foreignKey,
     );
   for (const suggestion of relationSuggestions) {
     const relTable = result.tables.find((t) => t.name === suggestion.table);
-    if (!relTable) continue;
+    if (!relTable || joins.replacedTables.has(suggestion.table)) continue;
 
     // Relation names are also the keys used to load relation rows at runtime. Keep
     // a matching existing key when rerunning setup, but default new relations to a
@@ -2124,6 +2210,7 @@ export async function runWizard(): Promise<void> {
     allColumnNames,
     [idColumn, updatedAtColumn, ...mappedColumnNames],
     relations,
+    offeredColumns,
   );
   if (leftOutNote) console.log(leftOutNote);
 
@@ -2381,7 +2468,7 @@ export async function runWizard(): Promise<void> {
         ...(updatedAtEpoch ? { updatedAtEpoch } : {}),
         ...publicUrls,
         fields,
-        ...(priceUnit ? { priceUnit } : {}),
+        ...priceSettings,
         ...(statusValues ? { statusValues } : {}),
         ...(unknownStatusPolicy ? { unknownStatusPolicy } : {}),
         ...(Object.keys(attributes).length > 0 ? { attributes } : {}),
@@ -2392,6 +2479,7 @@ export async function runWizard(): Promise<void> {
         ...(Object.keys(filterableColumns).length > 0 ? { filterableColumns } : {}),
         ...(Object.keys(relations).length > 0 ? { relations } : {}),
         ...(skippedLookups.length > 0 ? { skippedLookups } : {}),
+        ...(joins.skippedJoins.length > 0 ? { skippedJoins: joins.skippedJoins } : {}),
       },
     },
   };
@@ -2489,8 +2577,8 @@ export async function runWizard(): Promise<void> {
   // The wizard and `npm run validate` run on the host, while Compose runs the
   // connector in a container. Keep the host address in .env and let Compose
   // use its container-only override for loopback databases (#28984, #37400).
-  // `custom` never recommends Docker, so it keeps DB_HOST as-is.
-  const dockerLoopbackDbTrap = proxyTopology !== 'custom' && isLoopbackHost(dbHost);
+  // Every reverse-proxy choice can run in Docker, and `npm start` ignores it.
+  const dockerLoopbackDbTrap = isLoopbackHost(dbHost);
   // Build the .env content BEFORE writing connector.config.yml. mergeEnvironmentFile
   // (via serializeEnvValue) can still throw here for a rerun that reuses an
   // existingConfig password never run through the prompt's own validate — building
@@ -2632,16 +2720,6 @@ export async function runWizard(): Promise<void> {
     );
     console.log(`   Verify the public endpoint: curl -fsS https://${connectorDomain}/health`);
     console.log(`   Give Kasbly this URL: https://${connectorDomain}`);
-  } else if (proxyTopology === 'custom') {
-    console.log(
-      (hasExistingConfig || hasExistingEnv
-        ? `\n   Restart your npm start process (binds :${listenPort}; the bundled `
-        : `\n   Start the connector: npm run build && npm start (binds :${listenPort}; the bundled `) +
-        'Caddy service is not started)',
-    );
-    console.log(`   Put your own reverse proxy in front of this host on port ${listenPort}.`);
-    console.log(`   Verify locally: curl -fsS http://localhost:${listenPort}/health`);
-    console.log('   Give Kasbly the public HTTPS URL your reverse proxy exposes.');
   } else {
     console.log(
       // Naming the service starts it without Caddy (which depends on it, not the
@@ -2650,9 +2728,14 @@ export async function runWizard(): Promise<void> {
         ? `\n   Restart your npm start process (or \`${dockerReloadCommand}\` with Docker)`
         : '\n   Start the connector: npm run build && npm start (or `docker compose up -d connector` with Docker)',
     );
+    if (proxyTopology === 'custom') {
+      console.log(`   Put your own reverse proxy in front of this host on port ${listenPort}.`);
+    }
     console.log(`   Verify locally: curl -fsS http://localhost:${listenPort}/health`);
     console.log(
-      `   Give Kasbly this URL: http://<this-host>:${listenPort} (no public DNS name needed)`,
+      proxyTopology === 'custom'
+        ? '   Give Kasbly the public HTTPS URL your reverse proxy exposes.'
+        : `   Give Kasbly this URL: http://<this-host>:${listenPort} (no public DNS name needed)`,
     );
   }
   if (dockerLoopbackDbTrap) {

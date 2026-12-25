@@ -1,4 +1,5 @@
 import type {
+  FilterableColumnConfig,
   InventoryResourceConfig,
   RelationConfig,
   RelationOrderByConfig,
@@ -10,7 +11,12 @@ import {
   getRequiredColumns,
   getStatusFilterPredicate,
 } from './field-mapper.js';
-import { safeNumericRangeExpression, wholePriceExpression } from './numeric-range.js';
+import {
+  fallbackPriceExpression,
+  safeNumericRangeExpression,
+  wholePriceExpression,
+} from './numeric-range.js';
+import { throughRelationSource } from './through-relation.js';
 
 const MAX_PAGE_SIZE = 100;
 export const MAX_PAGE_OFFSET = 100_000;
@@ -133,16 +139,33 @@ function relationSubquery(
   // aliased as `__kasbly_search_relation`. Apply the filter first, then alias.
   // Project only the columns the outer query uses; `SELECT *` needs SELECT on
   // every column of the table, which a column-grant role does not have.
-  const relationFrom = relation.filter
-    ? `(SELECT ${filteredRelationProjection(relation.foreignKey, flattenedColumn, relation.orderBy)} FROM ${relationTable} WHERE (${relation.filter}))`
-    : relationTable;
+  const relationFrom = relation.through
+    ? throughRelationSource({
+        schema: relationSchema,
+        table: relation.table,
+        foreignKey: relation.foreignKey,
+        fields: [flattenedColumn],
+        through: relation.through,
+        orderColumn:
+          relation.orderBy && isSafeOrderByColumn(relation.orderBy.column)
+            ? relation.orderBy.column
+            : undefined,
+        filter: relation.filter,
+      })
+    : relation.filter
+      ? `(SELECT ${filteredRelationProjection(relation.foreignKey, flattenedColumn, relation.orderBy)} FROM ${relationTable} WHERE (${relation.filter}))`
+      : relationTable;
 
   // Placeholder escaping happens once, in the adapter, for the whole expression.
-  const orderByClause = flattenedRelationSearchOrderBy(
+  let orderByClause = flattenedRelationSearchOrderBy(
     relation.foreignKey,
     flattenedColumn,
     relation.orderBy,
   );
+  // As in `queryRelation`: tied join rows fall back to the value.
+  if (relation.through && relation.orderBy) {
+    orderByClause += `, (${RELATION_SEARCH_ALIAS}.${flattenedColumn})::text ASC NULLS LAST`;
+  }
   return (
     `${RELATION_SEARCH_ALIAS}.${flattenedColumn}::text AS value ` +
     `FROM ${relationFrom} AS ${RELATION_SEARCH_ALIAS} ` +
@@ -151,23 +174,27 @@ function relationSubquery(
   );
 }
 
+type EffectiveFilter = FilterableColumnConfig | { column: string; type: 'any' };
+
 /**
  * A `filter.<publishAs>` for each lookup relation, comparing the same value the
- * listing publishes. A lookup the health probe found incomparable is left out.
+ * listing publishes, and for each list read through a join table, matching any
+ * entry. A relation the health probe found incomparable is left out.
  */
-function getLookupFilterColumns(
+function getRelationFilterColumns(
   config: InventoryResourceConfig,
-): NonNullable<InventoryResourceConfig['filterableColumns']> {
-  const filters: NonNullable<InventoryResourceConfig['filterableColumns']> = {};
+): Record<string, EffectiveFilter> {
+  const filters: Record<string, EffectiveFilter> = {};
   const excludedNames = unsearchableRelations.get(config);
   for (const [name, relation] of Object.entries(config.relations ?? {})) {
-    if (!relation.lookup || excludedNames?.has(name)) continue;
+    if (!(relation.lookup || (relation.through && relation.flatten)) || excludedNames?.has(name)) {
+      continue;
+    }
     const subquery = relationSubquery(config, relation);
     if (!subquery) continue;
-    filters[relation.publishAs ?? name] = {
-      column: `(SELECT ${subquery} LIMIT 1)`,
-      type: 'string',
-    };
+    filters[relation.publishAs ?? name] = relation.lookup
+      ? { column: `(SELECT ${subquery} LIMIT 1)`, type: 'string' }
+      : { column: `SELECT ${subquery}`, type: 'any' };
   }
   return filters;
 }
@@ -323,12 +350,17 @@ function sortsByEpochText(column: string, config: InventoryResourceConfig): bool
 }
 
 /**
- * A test for "does this expression read the mapped price column, stored in the
- * currency's smallest unit?". Always false unless `priceUnit` is `minor`.
+ * A test for "does this expression read the mapped price column, whose published
+ * price differs from the stored value?". Always false unless `priceUnit` is
+ * `minor` or a `priceFallback` is set.
  */
-function minorUnitPriceMatcher(config: InventoryResourceConfig): (column: string) => boolean {
+function derivedPriceMatcher(config: InventoryResourceConfig): (column: string) => boolean {
   const priceColumn = config.fields['price']?.trim();
-  if (config.priceUnit !== 'minor' || !priceColumn || !isSafeColumnExpression(priceColumn)) {
+  if (
+    (config.priceUnit !== 'minor' && !config.priceFallback) ||
+    !priceColumn ||
+    !isSafeColumnExpression(priceColumn)
+  ) {
     return () => false;
   }
   const priceName = resolvedColumnName(priceColumn);
@@ -350,9 +382,9 @@ function minorUnitPriceMatcher(config: InventoryResourceConfig): (column: string
  */
 function getEffectiveFilterableColumns(
   config: InventoryResourceConfig,
-): NonNullable<InventoryResourceConfig['filterableColumns']> {
-  // An explicit entry wins over the filter a lookup provides.
-  const configured = { ...getLookupFilterColumns(config), ...config.filterableColumns };
+): Record<string, EffectiveFilter> {
+  // An explicit entry wins over the filter a relation provides.
+  const configured = { ...getRelationFilterColumns(config), ...config.filterableColumns };
   const effective = { ...configured };
   const statusField = config.fields.status?.trim();
   if (!effective.status && statusField && !statusField.startsWith("'")) {
@@ -518,8 +550,10 @@ export function buildQuery(params: RawQueryParams, config: InventoryResourceConf
   // The mapped price may be a text column, which PostgreSQL orders lexicographically
   // ('100' before '9') ahead of the page limit; the response serves it as a number.
   const sortsByPrice = canonicalSortColumn !== undefined && requestedSortBy === 'price';
-  const isMinorUnitPrice = minorUnitPriceMatcher(config);
-  const sortsByMinorUnitPrice = isMinorUnitPrice(sortBy);
+  const isDerivedPrice = derivedPriceMatcher(config);
+  const sortsByDerivedPrice = isDerivedPrice(sortBy);
+  const inMinorUnits = config.priceUnit === 'minor';
+  const priceFallback = config.priceFallback || undefined;
 
   // Search across searchable columns
   // Split search into individual terms — each term must match at least one searchable column (AND between terms, OR between columns per term)
@@ -583,11 +617,13 @@ export function buildQuery(params: RawQueryParams, config: InventoryResourceConf
     // A literal status was answered above; it has no column to compare.
     if (filterKey === 'status' && fixedStatus && config.fields['status'] !== undefined) continue;
 
-    // The caller speaks whole currency, so every filter on a smallest-unit
-    // price column compares the converted number.
-    if (isMinorUnitPrice(filterConfig.column)) {
+    // The caller speaks the published price, so every filter on such a price
+    // column compares the converted number.
+    if (isDerivedPrice(filterConfig.column)) {
       conditions.push({
-        column: wholePriceExpression(filterConfig.column, config.fields['currency']!),
+        column: inMinorUnits
+          ? wholePriceExpression(filterConfig.column, config.fields['currency']!, priceFallback)
+          : fallbackPriceExpression(filterConfig.column, priceFallback!),
         operator: filterConfig.type === 'gte' ? '>=' : filterConfig.type === 'lte' ? '<=' : '=',
         value: parseNumericFilter(paramValue, paramKey),
       });
@@ -595,6 +631,10 @@ export function buildQuery(params: RawQueryParams, config: InventoryResourceConf
     }
 
     switch (filterConfig.type) {
+      case 'any':
+        assertNoNulByte(paramValue, paramKey);
+        conditions.push({ column: filterConfig.column, operator: 'ANY ILIKE', value: paramValue });
+        break;
       case 'string':
         assertNoNulByte(paramValue, paramKey);
         if (filterKey === 'status') {
@@ -666,9 +706,12 @@ export function buildQuery(params: RawQueryParams, config: InventoryResourceConf
       {
         column: sortBy,
         direction: sortDirection,
-        ...(sortsByPrice || sortsByMinorUnitPrice ? { numeric: true } : {}),
+        ...(sortsByPrice || sortsByDerivedPrice ? { numeric: true } : {}),
         // Rows may mix currencies, so the order follows the converted amount.
-        ...(sortsByMinorUnitPrice ? { minorUnitCurrency: config.fields['currency']! } : {}),
+        ...(sortsByDerivedPrice && inMinorUnits
+          ? { minorUnitCurrency: config.fields['currency']! }
+          : {}),
+        ...(sortsByDerivedPrice && priceFallback ? { priceFallbackColumn: priceFallback } : {}),
         ...(sortsByIsoTextInstant(sortBy, config) ? { isoTextInstant: true } : {}),
         ...(sortsByEpochText(sortBy, config) ? { epochText: true } : {}),
       },

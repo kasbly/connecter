@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { findStatusValueConflicts } from '../mapping/field-mapper.js';
+import { isPlainColumn } from '../mapping/through-relation.js';
 
 const defaultStatusValues = {
   ACTIVE: ['ACTIVE', 'active'],
@@ -117,6 +118,13 @@ const relationSchema = z.object({
   searchable: z.boolean().optional(),
   publishAs: z.string().optional(),
   lookup: z.boolean().optional(),
+  through: z
+    .object({
+      table: postgresIdentifierSchema,
+      column: z.string().min(1),
+      key: z.string().min(1),
+    })
+    .optional(),
   orderBy: z
     .object({
       column: z.string().min(1),
@@ -158,6 +166,13 @@ const inventoryResourceSchema = z.object({
   // Optional with no default: a config without an answer keeps publishing the
   // column's number unchanged.
   priceUnit: z.enum(['whole', 'minor']).optional(),
+  // Also read by name in the price filters and sort, so it must be one column.
+  priceFallback: z
+    .union([
+      z.string().regex(/^([A-Za-z_][A-Za-z0-9_]*|"(?:[^"]|"")+")$/, 'must be one column name'),
+      z.literal(false),
+    ])
+    .optional(),
   // Defaulted as a whole object, never per key: an absent block still means
   // "use Kasbly's own vocabulary", but a block the merchant partially filled in
   // is their declaration of which source values exist. Per-key defaults used to
@@ -192,6 +207,7 @@ const inventoryResourceSchema = z.object({
   searchableColumns: z.array(z.string()).optional(),
   filterableColumns: z.record(z.string(), filterableColumnSchema).optional(),
   skippedLookups: z.array(z.string()).optional(),
+  skippedJoins: z.array(z.string()).optional(),
   relations: z
     .record(z.string(), relationSchema)
     .superRefine((relations, ctx) => {
@@ -204,6 +220,23 @@ const inventoryResourceSchema = z.object({
             code: 'custom',
             path: [relationName, 'lookup'],
             message: `Relation "${relationName}": a lookup publishes one value, so it needs "flatten" and cannot set "imageUrlField".`,
+          });
+        }
+        if (
+          relation.through &&
+          (relation.lookup ||
+            ![
+              relation.foreignKey,
+              relation.through.column,
+              relation.through.key,
+              ...Object.values(relation.fields),
+              ...(relation.orderBy ? [relation.orderBy.column] : []),
+            ].every(isPlainColumn))
+        ) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [relationName, 'through'],
+            message: `Relation "${relationName}": a "through" relation cannot be a lookup, and its foreignKey, through columns, fields and orderBy column must each name one column.`,
           });
         }
         for (const selector of ['imageUrlField', 'flatten'] as const) {

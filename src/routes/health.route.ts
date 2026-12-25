@@ -433,6 +433,7 @@ export async function probeInventoryResource(
             fields: relationConfig.fields,
             filter: relationConfig.filter,
             orderBy: relationConfig.orderBy,
+            ...(relationConfig.through ? { through: relationConfig.through } : {}),
           });
           return [relationName, relationRows] as const;
         } catch (error) {

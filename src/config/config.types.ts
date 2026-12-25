@@ -68,6 +68,16 @@ export interface RelationOrderByConfig {
   direction: 'asc' | 'desc';
 }
 
+/** The far side of a relation whose `table` is a join table. */
+export interface RelationThroughConfig {
+  /** The table that holds the published columns, in the relation's schema. */
+  table: string;
+  /** Join table column pointing at it. */
+  column: string;
+  /** Its column that `column` references. */
+  key: string;
+}
+
 export interface RelationConfig {
   /** PostgreSQL schema containing this relation. Defaults to the inventory resource's schema. */
   schema?: string;
@@ -101,6 +111,13 @@ export interface RelationConfig {
    * `filter.<publishAs>` compares it.
    */
   lookup?: boolean;
+  /**
+   * `table` is a join table (`product_categories`): `foreignKey`, `filter` and
+   * `orderBy` are its columns, while `fields` are columns of `through.table`.
+   * A `flatten` value is published as a list and `filter.<publishAs>` matches
+   * any entry; `category` also fills the listing's category with the first.
+   */
+  through?: RelationThroughConfig;
 }
 
 /**
@@ -125,6 +142,12 @@ export interface InventoryResourceConfig {
   fields: Record<string, string>;
   /** Unit of the `fields.price` column; omitted means the number is published as it is. */
   priceUnit?: PriceUnit;
+  /**
+   * Regular-price column behind a sale column in `fields.price`, used when the
+   * sale price is empty, 0 or negative. `false` records that setup offered it
+   * and the merchant declined.
+   */
+  priceFallback?: string | false;
   /** Values used by the source system for each Kasbly inventory status. */
   statusValues?: StatusValuesConfig;
   /** Non-sellable status assigned when a source value is not in statusValues. */
@@ -135,6 +158,8 @@ export interface InventoryResourceConfig {
   relations?: Record<string, RelationConfig>;
   /** Listing columns whose lookup the merchant declined, so a setup rerun keeps that answer. */
   skippedLookups?: string[];
+  /** Join tables whose far side the merchant declined, as `table__column`. */
+  skippedJoins?: string[];
 }
 
 export interface ResourcesConfig {

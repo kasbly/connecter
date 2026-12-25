@@ -8,7 +8,7 @@ import {
   splitConditions,
 } from '../query-builder.js';
 import { STATUS_VALUE_BTRIM_CHARS_SQL as BTRIM_CHARS } from '../field-mapper.js';
-import { safeNumericRangeExpression } from '../numeric-range.js';
+import { fallbackPriceExpression, safeNumericRangeExpression } from '../numeric-range.js';
 import { buildOrderByClause } from '../../db/postgres.adapter.js';
 import type { InventoryResourceConfig } from '../../config/config.types.js';
 
@@ -1316,5 +1316,126 @@ describe('priceUnit: minor (#44262)', () => {
         { column: '"price_cents"', operator: '=', value: '5' },
       ]);
     }
+  });
+});
+
+describe('priceFallback (#44473)', () => {
+  const config: InventoryResourceConfig = {
+    table: 'products',
+    idColumn: 'id',
+    fields: { title: 'title', price: '"sale_price"', currency: "'SAR'" },
+    priceFallback: '"regular_price"',
+    filterableColumns: {
+      minPrice: { column: '"sale_price"', type: 'gte' },
+      maxPrice: { column: 'sale_price', type: 'lte' },
+      minRegular: { column: '"regular_price"', type: 'gte' },
+    },
+  };
+  const effective = (sale: string) => fallbackPriceExpression(sale, '"regular_price"');
+
+  it('takes the regular price when the sale price is empty or not above 0', () => {
+    expect(effective('"sale_price"')).toBe(
+      `CASE WHEN "sale_price" IS NULL OR btrim("sale_price"::text, ${BTRIM_CHARS}) = '' ` +
+        `OR (${safeNumericRangeExpression('"sale_price"')}) <= 0 ` +
+        `THEN ${safeNumericRangeExpression('"regular_price"')} ` +
+        `ELSE ${safeNumericRangeExpression('"sale_price"')} END`,
+    );
+  });
+
+  it('compares the price filters against the published price', () => {
+    const { conditions } = buildQuery(
+      { 'filter.minPrice': '5', 'filter.maxPrice': '9', 'filter.minRegular': '1' },
+      config,
+    );
+    expect(conditions).toEqual([
+      { column: effective('"sale_price"'), operator: '>=', value: 5 },
+      { column: effective('sale_price'), operator: '<=', value: 9 },
+      { column: safeNumericRangeExpression('"regular_price"'), operator: '>=', value: 1 },
+    ]);
+  });
+
+  it.each(['price', 'sale_price'])('sorts sortBy=%s by the published price', (sortBy) => {
+    const { sort } = buildQuery({ sortBy, sortDirection: 'asc' }, config);
+    expect(buildOrderByClause(sort)).toBe(`${effective('"sale_price"')} ASC NULLS LAST, id DESC`);
+    expect(() => buildOrderByClause({ ...sort, priceFallbackColumn: 'x; DROP TABLE t' })).toThrow(
+      /unsafe column expression/,
+    );
+  });
+
+  it('converts both columns from the smallest unit', () => {
+    const minor: InventoryResourceConfig = { ...config, priceUnit: 'minor' };
+    const converted = `((${effective('"sale_price"')}) / 100)`;
+    const query = buildQuery({ 'filter.minPrice': '5', sortBy: 'price' }, minor);
+    expect(query.conditions[0]!.column).toBe(converted);
+    expect(buildOrderByClause(query.sort)).toBe(`${converted} DESC NULLS LAST, id DESC`);
+  });
+
+  it('leaves a declined fallback on the stored column', () => {
+    const query = buildQuery(
+      { 'filter.minPrice': '5', sortBy: 'price' },
+      { ...config, priceFallback: false },
+    );
+    expect(query.conditions[0]!.column).toBe(safeNumericRangeExpression('"sale_price"'));
+    expect(query.sort).not.toHaveProperty('priceFallbackColumn');
+  });
+});
+
+describe('lists through a join table (#44472)', () => {
+  const relation = {
+    table: 'product_categories',
+    foreignKey: '"product_id"',
+    referenceKey: '"id"',
+    fields: { category: '"name"' },
+    flatten: 'category',
+    publishAs: 'category',
+    through: { table: 'categories', column: '"category_id"', key: '"id"' },
+    orderBy: { column: '"position"', direction: 'asc' as const },
+    filter: 'hidden IS NOT TRUE',
+  };
+  const config: InventoryResourceConfig = {
+    ...baseConfig,
+    table: 'products',
+    searchableColumns: ['title'],
+    filterableColumns: {},
+    relations: { product_categories__category_id: relation },
+  };
+  const source =
+    '(SELECT "__kasbly_join"."product_id" AS "product_id", "__kasbly_join"."position" AS "position", ' +
+    '"__kasbly_far"."name" AS "name" FROM (SELECT "product_id", "position", "category_id" FROM ' +
+    '"public"."product_categories" WHERE (hidden IS NOT TRUE)) AS "__kasbly_join" JOIN ' +
+    '"public"."categories" AS "__kasbly_far" ON "__kasbly_far"."id" = "__kasbly_join"."category_id")';
+
+  it('filters on any value in the list, not only the first', () => {
+    const { conditions, ignoredFilters } = buildQuery({ 'filter.category': 'Bags' }, config);
+
+    expect(ignoredFilters).toEqual([]);
+    expect(conditions).toEqual([
+      {
+        column:
+          'SELECT __kasbly_search_relation."name"::text AS value ' +
+          `FROM ${source} AS __kasbly_search_relation ` +
+          'WHERE __kasbly_search_relation."product_id" = "public"."products"."id" ' +
+          'ORDER BY __kasbly_search_relation."position" ASC NULLS LAST, ' +
+          '(__kasbly_search_relation."name")::text ASC NULLS LAST',
+        operator: 'ANY ILIKE',
+        value: 'Bags',
+      },
+    ]);
+    expect(splitConditions(conditions).filterConditions).toHaveLength(1);
+  });
+
+  it('searches the names', () => {
+    const { conditions } = buildQuery({ search: 'Shoes' }, config);
+
+    expect(conditions.map((c) => c.column)).toEqual(['title', expect.stringContaining(source)]);
+  });
+
+  it('adds no filter once the probe leaves the relation out', () => {
+    const excluded = { ...config };
+    excludeRelationFromSearch(excluded, 'product_categories__category_id');
+
+    expect(buildQuery({ 'filter.category': 'Bags' }, excluded).ignoredFilters).toEqual([
+      'category',
+    ]);
   });
 });

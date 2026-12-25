@@ -534,6 +534,7 @@ async function loadRelation(
       fields: relationConfig.fields,
       filter: relationConfig.filter,
       orderBy: relationConfig.orderBy,
+      ...(relationConfig.through ? { through: relationConfig.through } : {}),
     });
     return [relationName, result] as const;
   } catch (error) {

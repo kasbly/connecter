@@ -1,3 +1,4 @@
+import type { InventoryStatus } from '../config/config.types.js';
 import type { IntrospectedColumn, IntrospectedTable, ForeignKeyInfo } from './introspect.js';
 
 export interface FieldSuggestion {
@@ -37,6 +38,70 @@ export function isMinorUnitColumnName(name: string): boolean {
   return words.some(
     (word) => MINOR_UNIT_WORDS.has(word) || /^(price|amount)(cents|halalas|fils|minor)$/.test(word),
   );
+}
+
+// `sale_price` is filled only while an item is on sale.
+const SALE_PRICE_PATTERN = new RegExp(`^sale_?price(?:${CURRENCY_SUFFIX})?$`, 'i');
+// Names of the price behind a sale price, most specific first.
+const REGULAR_PRICE_NAMES = [
+  'regular_?price',
+  'price',
+  'list_?price',
+  'retail_?price',
+  'unit_?price',
+  'amount',
+];
+
+function findPriceColumn(columns: IntrospectedColumn[], name: string, currency?: string) {
+  const pattern = new RegExp(`^${name}${currency ? `_?${currency}` : ''}$`, 'i');
+  return columns.find(
+    (column) =>
+      (NUMERIC_TYPES.has(column.type.trim().toLowerCase()) || isTextColumn(column)) &&
+      pattern.test(column.name),
+  )?.name;
+}
+
+/** The regular-price column behind a sale column, in the same currency. */
+export function suggestPriceFallback(
+  columns: IntrospectedColumn[],
+  priceColumn: string,
+): string | undefined {
+  const sale = SALE_PRICE_PATTERN.exec(priceColumn);
+  if (!sale) return undefined;
+  for (const name of REGULAR_PRICE_NAMES) {
+    const regular = findPriceColumn(columns, name, sale[1]);
+    if (regular) return regular;
+  }
+  return undefined;
+}
+
+/**
+ * The price to preselect on a table with a sale price, whatever the column
+ * order. A column that already holds what is charged wins; otherwise the sale
+ * price, when a regular price can stand in for it.
+ */
+function pickPriceBesideSalePrice(columns: IntrospectedColumn[]): string | undefined {
+  // A plain `sale_price` sorts ahead of its currency-suffixed spellings.
+  const saleColumns = columns
+    .filter((column) => SALE_PRICE_PATTERN.test(column.name))
+    .map((column) => column.name)
+    .sort((a, b) => a.length - b.length || a.localeCompare(b));
+  for (const sale of saleColumns) {
+    const currency = SALE_PRICE_PATTERN.exec(sale)![1];
+    // A suffixed pair never displaces a price column without a currency.
+    if (currency && findPriceColumn(columns, '(price|amount|(selling|current|final)_?price)')) {
+      continue;
+    }
+    // `price` beside `regular_price` is the price charged now.
+    const charged =
+      findPriceColumn(columns, '(selling|current|final)_?price', currency) ??
+      (findPriceColumn(columns, 'regular_?price', currency)
+        ? findPriceColumn(columns, 'price', currency)
+        : undefined);
+    if (charged) return charged;
+    if (suggestPriceFallback(columns, sale)) return sale;
+  }
+  return undefined;
 }
 
 // Standard field mappings — ordered by priority
@@ -299,7 +364,11 @@ export function suggestFieldMappings(columns: IntrospectedColumn[]): FieldSugges
   // First pass: match standard fields (high-priority)
   for (const { target, patterns, fallbackStages, type } of FIELD_PATTERNS) {
     let matchedTarget = false;
-    for (const stage of [patterns, ...(fallbackStages ?? [])]) {
+    const besideSale = target === 'price' ? pickPriceBesideSalePrice(columns) : undefined;
+    const stages = [patterns, ...(fallbackStages ?? [])];
+    // The name matched one of the price patterns, so it is safe in a RegExp.
+    if (besideSale) stages.unshift([new RegExp(`^${besideSale}$`)]);
+    for (const stage of stages) {
       for (const col of columns) {
         if (matchedTarget) break;
         if (usedColumns.has(col.name)) continue;
@@ -697,6 +766,265 @@ export function suggestLookups(
       },
     ];
   });
+}
+
+// =========================================================================
+// Join Table Suggestions
+// =========================================================================
+
+/** The far side of a join table: `product_categories` -> `categories.name`. */
+export interface JoinSuggestion {
+  /** The join table, its key to the listing, and the listing column it holds. */
+  table: string;
+  foreignKeyColumn: string;
+  toColumn: string;
+  /** The far table, the join column pointing at it, and the column that references. */
+  farTable: string;
+  farColumn: string;
+  farKeyColumn: string;
+  kind: 'names' | 'images';
+  valueColumn: string;
+  publishAs: string;
+  orderBy?: { column: string; direction: 'asc' | 'desc' };
+  recommended: boolean;
+  /** The join table holds nothing of its own worth offering as a child table. */
+  linkOnly: boolean;
+}
+
+export interface UnsupportedJoin {
+  table: string;
+  reason: string;
+  linkOnly: boolean;
+}
+
+const JOIN_POSITION_COLUMN = /^(sort_?order|display_?order|position|order|sort|rank|sequence)$/i;
+const JOIN_PRIMARY_COLUMN = /^is_?(primary|default|main|cover|featured)$/i;
+const MEDIA_TABLE_NAME = /(image|photo|picture|media|galler(y|ie))s?$/i;
+
+function joinOrder(
+  columns: IntrospectedColumn[],
+  kind: JoinSuggestion['kind'],
+): JoinSuggestion['orderBy'] {
+  const position = columns.find((column) => JOIN_POSITION_COLUMN.test(column.name));
+  const primary = columns.find((column) => JOIN_PRIMARY_COLUMN.test(column.name));
+  // Photos follow their position; a single category is best told by the flag.
+  const chosen = kind === 'images' ? (position ?? primary) : (primary ?? position);
+  if (!chosen) return undefined;
+  return { column: chosen.name, direction: chosen === primary ? 'desc' : 'asc' };
+}
+
+/**
+ * Tables with one single-column foreign key to the listing table and one to
+ * another table. A join table setup cannot publish is returned in `unsupported`
+ * with the reason. A table with data of its own (order lines, reviews) is only
+ * mentioned when its far side is a catalog fact.
+ */
+export function suggestJoins(
+  mainTable: string,
+  tables: IntrospectedTable[],
+  foreignKeys: ForeignKeyInfo[],
+  pickImageColumn: (columns: IntrospectedColumn[]) => IntrospectedColumn | undefined,
+): { joins: JoinSuggestion[]; unsupported: UnsupportedJoin[] } {
+  const joins: JoinSuggestion[] = [];
+  const unsupported: UnsupportedJoin[] = [];
+  const isTenant = (fk: ForeignKeyInfo) =>
+    TENANT_COLUMN_PATTERNS.some((pattern) => pattern.test(fk.fromColumn));
+
+  for (const table of tables) {
+    if (table.name === mainTable) continue;
+    const own = foreignKeys.filter((fk) => fk.fromTable === table.name);
+    const constraints = [...new Set(own.map((fk) => fk.constraintName))].map((name) =>
+      own.filter((fk) => fk.constraintName === name),
+    );
+    const toMain = constraints.filter((group) => group[0]!.toTable === mainTable);
+    let toOther = constraints.filter((group) => group[0]!.toTable !== mainTable);
+    // A tenant key on every table is not a second side of the join.
+    const sides = toOther.filter((group) => !group.every(isTenant));
+    if (sides.length > 0) toOther = sides;
+    if (toMain.length !== 1 || toOther.length === 0) continue;
+
+    const keyColumns = new Set(own.map((fk) => fk.fromColumn));
+    const linkOnly = table.columns.every(
+      (column) =>
+        keyColumns.has(column.name) ||
+        column.isPrimaryKey ||
+        isTemporalColumn(column) ||
+        JOIN_POSITION_COLUMN.test(column.name) ||
+        JOIN_PRIMARY_COLUMN.test(column.name) ||
+        TENANT_COLUMN_PATTERNS.some((pattern) => pattern.test(column.name)),
+    );
+    const reject = (reason: string, catalogFact = false) => {
+      if (linkOnly || catalogFact) unsupported.push({ table: table.name, reason, linkOnly });
+    };
+    if (toOther.length > 1) {
+      reject('it links to more than one other table');
+      continue;
+    }
+    if (toMain[0]!.length > 1 || toOther[0]!.length > 1) {
+      reject('its foreign key spans more than one column');
+      continue;
+    }
+
+    const listingKey = toMain[0]![0]!;
+    const farKey = toOther[0]![0]!;
+    const far = tables.find((candidate) => candidate.name === farKey.toTable);
+    if (!far) continue;
+
+    const canonical = (word: string) =>
+      /^(product_?)?tag$/i.test(word)
+        ? 'tags'
+        : LOOKUP_NAMES.find(([pattern]) => pattern.test(word))?.[1];
+    const known =
+      canonical(farKey.fromColumn.replace(/_?id$/i, '')) ?? canonical(singularName(far.name));
+    const mediaNamed = MEDIA_TABLE_NAME.test(far.name);
+    const catalogFact = mediaNamed || known !== undefined;
+    const nameColumn = pickLookupNameColumn(far, farKey.toColumn);
+    const imageColumn = pickImageColumn(
+      far.columns.filter(
+        (column) =>
+          column.name !== farKey.toColumn &&
+          isAttributeEligibleColumn(column) &&
+          !isTemporalColumn(column),
+      ),
+    )?.name;
+    const isImages = imageColumn !== undefined && (mediaNamed || nameColumn === undefined);
+    const valueColumn = isImages ? imageColumn : nameColumn;
+    if (valueColumn === undefined || (mediaNamed && !isImages)) {
+      reject(
+        `${far.name} has no ${mediaNamed ? '' : 'name column or '}photo URL column`,
+        catalogFact,
+      );
+      continue;
+    }
+    const typeColumn = isImages
+      ? (suggestImageTypeColumn(far.columns) ?? suggestImageTypeColumn(table.columns))
+      : null;
+    if (typeColumn !== null) {
+      reject(
+        `its "${typeColumn}" column means setup cannot tell product photos from other files`,
+        catalogFact,
+      );
+      continue;
+    }
+
+    const kind = isImages ? 'images' : 'names';
+    const recommended = isImages
+      ? mediaNamed || /^(image|photo|picture)/i.test(valueColumn)
+      : known !== undefined;
+    // A table with its own data stays an ordinary child table unless the far side matters.
+    if (!linkOnly && !recommended) continue;
+    const orderBy = joinOrder(table.columns, kind);
+    joins.push({
+      table: table.name,
+      foreignKeyColumn: listingKey.fromColumn,
+      toColumn: listingKey.toColumn,
+      farTable: far.name,
+      farColumn: farKey.fromColumn,
+      farKeyColumn: farKey.toColumn,
+      kind,
+      valueColumn,
+      publishAs: known ?? (LOOKUP_RESERVED_NAMES.test(far.name) ? `${far.name}_list` : far.name),
+      ...(orderBy ? { orderBy } : {}),
+      recommended,
+      linkOnly,
+    });
+  }
+
+  return { joins, unsupported };
+}
+
+// =========================================================================
+// Status Lookup Suggestions
+// =========================================================================
+
+/** Id columns named like a status, most specific first. `state` can also mean a place. */
+const STATUS_ID_PATTERNS = [/^status_?id$/i, /^listing_?status_?id$/i, /^state_?id$/i];
+
+export function statusIdColumns(columns: IntrospectedColumn[]): string[] {
+  return STATUS_ID_PATTERNS.flatMap((pattern) =>
+    columns.filter((column) => pattern.test(column.name)).map((column) => column.name),
+  );
+}
+
+export interface StatusLookup {
+  table: string;
+  keyColumn: string;
+  nameColumn: string;
+}
+
+/** The table with a name column that one listing column points at (`status_id` -> `statuses.name`). */
+export function findStatusLookup(
+  mainTable: string,
+  column: string,
+  tables: IntrospectedTable[],
+  foreignKeys: ForeignKeyInfo[],
+): StatusLookup | undefined {
+  const own = foreignKeys.filter((fk) => fk.fromTable === mainTable);
+  for (const fk of own) {
+    if (fk.fromColumn !== column || fk.toTable === mainTable) continue;
+    if (own.filter((other) => other.constraintName === fk.constraintName).length !== 1) continue;
+    const table = tables.find((candidate) => candidate.name === fk.toTable);
+    const nameColumn =
+      table &&
+      (pickLookupNameColumn(table, fk.toColumn) ??
+        table.columns.find(
+          (candidate) =>
+            /^(status|state)(_?name)?(_?(en|ar|english|arabic))?$/i.test(candidate.name) &&
+            (isTextColumn(candidate) || candidate.isEnum === true),
+        )?.name);
+    if (nameColumn) return { table: fk.toTable, keyColumn: fk.toColumn, nameColumn };
+  }
+  return undefined;
+}
+
+// Names a status table commonly uses. Anything else stays unmapped until answered.
+const STATUS_NAMES = new Map<string, InventoryStatus>([
+  ['active', 'ACTIVE'],
+  ['available', 'ACTIVE'],
+  ['for sale', 'ACTIVE'],
+  ['in stock', 'ACTIVE'],
+  ['published', 'ACTIVE'],
+  ['draft', 'DRAFT'],
+  ['reserved', 'RESERVED'],
+  ['on hold', 'RESERVED'],
+  ['sold', 'SOLD'],
+  ['sold out', 'SOLD'],
+  ['expired', 'EXPIRED'],
+]);
+
+export function statusFromName(name: string): InventoryStatus | undefined {
+  return STATUS_NAMES.get(
+    name
+      .trim()
+      .toLowerCase()
+      .replace(/[\s_-]+/g, ' '),
+  );
+}
+
+// Yes/no column names that say what `true` means. Anchored, so
+// `sold_individually` or `unsold` are not read as "sold".
+const SOLD_FLAG = /^(is_?)?sold(_?out)?$/i;
+const HIDDEN_FLAG = /^(is_?)?(archived|disabled|hidden)$/i;
+const AVAILABLE_FLAG =
+  /^(is_?)?(in_?stock|stock|available|active|published|visible|enabled|for_?sale)$/i;
+
+/** The status a `true`/`false` value stands for, only when the column name says. */
+export function statusFromFlag(column: string, value: string): InventoryStatus | undefined {
+  const flag = value.toLowerCase();
+  if (flag !== 'true' && flag !== 'false') return undefined;
+  const yes = flag === 'true';
+  if (SOLD_FLAG.test(column)) return yes ? 'SOLD' : 'ACTIVE';
+  if (HIDDEN_FLAG.test(column)) return yes ? 'DRAFT' : 'ACTIVE';
+  if (AVAILABLE_FLAG.test(column)) return yes ? 'ACTIVE' : 'SOLD';
+  return undefined;
+}
+
+/** A yes/no `sold` column, for the status question when nothing else holds the status. */
+export function suggestSoldColumn(columns: IntrospectedColumn[]): string | undefined {
+  return columns.find(
+    (column) =>
+      ['boolean', 'bool'].includes(column.type.trim().toLowerCase()) && SOLD_FLAG.test(column.name),
+  )?.name;
 }
 
 // =========================================================================

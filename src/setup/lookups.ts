@@ -1,12 +1,76 @@
 import { confirm } from '@inquirer/prompts';
+import type { Knex } from 'knex';
 import type { InventoryResourceConfig, RelationConfig } from '../config/config.types.js';
-import type { IntrospectedTable } from './introspect.js';
+import { escapeRawFragmentPlaceholders, qualifiedTable } from '../db/postgres.adapter.js';
+import { toStatusValueToken } from '../mapping/field-mapper.js';
+import type { ForeignKeyInfo, IntrospectedColumn, IntrospectedTable } from './introspect.js';
 import {
+  findStatusLookup,
   postgresIdentifierLookup,
+  statusFromName,
+  statusIdColumns,
   unquotePostgresIdentifier,
   type FieldSuggestion,
   type LookupSuggestion,
+  type StatusLookup,
 } from './suggest.js';
+
+// A status table is a handful of rows; the cap only guards against a mistaken key.
+const STATUS_NAME_LIMIT = 1_000;
+
+/** Names in a status lookup table, keyed by the value the listing column holds. */
+export async function readStatusNames(
+  db: Knex,
+  schema: string,
+  lookup: StatusLookup,
+  quote: (name: string) => string,
+): Promise<Map<string, string>> {
+  const key = escapeRawFragmentPlaceholders(quote(lookup.keyColumn));
+  const name = escapeRawFragmentPlaceholders(quote(lookup.nameColumn));
+  const result = await db.raw<{ rows: Array<{ value: unknown; label: unknown }> }>(
+    `SELECT ${key} AS "value", ${name} AS "label" FROM ${qualifiedTable(schema, lookup.table)} LIMIT ?`,
+    [STATUS_NAME_LIMIT],
+  );
+  return new Map(
+    result.rows.flatMap((row) => {
+      const label = String(row.label ?? '').trim();
+      return label ? [[toStatusValueToken(row.value), label] as const] : [];
+    }),
+  );
+}
+
+/**
+ * Status-named id columns that point at a table with names, and the one to
+ * preselect. `state_id` often means a place, so it is preselected only when
+ * its table holds at least one status name.
+ */
+export async function suggestStatusLookup(options: {
+  db: Knex;
+  schema: string;
+  tableName: string;
+  columns: IntrospectedColumn[];
+  tables: IntrospectedTable[];
+  foreignKeys: ForeignKeyInfo[];
+  quote: (name: string) => string;
+}): Promise<{ lookupColumns: Set<string>; suggestedColumn: string | undefined }> {
+  const { db, schema, tableName, columns, tables, foreignKeys, quote } = options;
+  const lookupColumns = new Set<string>();
+  let suggestedColumn: string | undefined;
+  for (const column of statusIdColumns(columns)) {
+    const lookup = findStatusLookup(tableName, column, tables, foreignKeys);
+    if (!lookup) continue;
+    lookupColumns.add(column);
+    if (suggestedColumn !== undefined) continue;
+    if (
+      /^state_?id$/i.test(column) &&
+      ![...(await readStatusNames(db, schema, lookup, quote)).values()].some(statusFromName)
+    ) {
+      continue;
+    }
+    suggestedColumn = column;
+  }
+  return { lookupColumns, suggestedColumn };
+}
 
 /**
  * Offers each lookup table the listing rows point at. A rerun defaults to the
@@ -27,6 +91,7 @@ export async function collectLookups(options: {
   const lookups: Record<string, RelationConfig> = {};
   const skippedLookups: string[] = [];
   const askedLookupRelations: string[] = [];
+  const offeredColumns: string[] = [];
 
   for (const suggestion of suggestions) {
     const joining = Object.entries(existingInventory?.relations ?? {}).filter(
@@ -64,6 +129,7 @@ export async function collectLookups(options: {
       (column) => unquotePostgresIdentifier(column) === suggestion.column,
     );
     const source = `${suggestion.table}.${nameColumn}`;
+    offeredColumns.push(suggestion.column);
     const accepted = await confirm({
       message:
         publishAs === 'category'
@@ -91,7 +157,7 @@ export async function collectLookups(options: {
     };
   }
 
-  return { lookups, skippedLookups, askedLookupRelations };
+  return { lookups, skippedLookups, askedLookupRelations, offeredColumns };
 }
 
 /**
@@ -102,6 +168,8 @@ export function formatLeftOutIdColumns(
   columnNames: string[],
   publishedColumns: (string | undefined)[],
   relations: Record<string, RelationConfig>,
+  /** Columns Step 3 asked a lookup question about. */
+  offeredColumns: string[],
 ): string | null {
   const published = new Set([
     ...publishedColumns,
@@ -111,8 +179,15 @@ export function formatLeftOutIdColumns(
   ]);
   const leftOut = columnNames.filter((name) => /(Id|_id)$/.test(name) && !published.has(name));
   if (leftOut.length === 0) return null;
+  const offered = leftOut.filter((name) => offeredColumns.includes(name));
+  const lookupAdvice =
+    offered.length === 0
+      ? ''
+      : offered.length === leftOut.length
+        ? 'accept its lookup table in Step 3 or '
+        : `accept the lookup table Step 3 offered for ${offered.join(', ')} or `;
   return (
     `\nNote: left out of the catalog: ${leftOut.join(', ')}. To publish what an id ` +
-    'column points at, accept its lookup table in Step 3 or expose the value through a view.'
+    `column points at, ${lookupAdvice}expose the value through a view.`
   );
 }

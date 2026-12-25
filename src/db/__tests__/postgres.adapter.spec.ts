@@ -2485,3 +2485,70 @@ describe.each([
     }
   });
 });
+
+describe('PostgresAdapter join tables (#44472)', () => {
+  beforeEach(() => {
+    rawMock.mockClear();
+  });
+
+  const through = { table: 'media', column: '"media_id"', key: '"id"' };
+
+  it('reads photos through the join table in position order, then by URL', async () => {
+    const adapter = new PostgresAdapter(createDatabaseConfig());
+    await adapter.connect();
+    rawMock.mockClear();
+
+    await adapter.queryRelation({
+      schema: 'shop',
+      table: 'product_media',
+      foreignKey: '"product_id"',
+      parentIds: [],
+      fields: { url: '"url?"' },
+      through,
+      filter: 'hidden IS NOT TRUE',
+      orderBy: { column: '"position"', direction: 'asc' },
+    });
+
+    expect(rawMock).toHaveBeenCalledWith(
+      'SELECT "url\\?" as "url", "product_id" as "__fk" FROM ' +
+        '(SELECT "__kasbly_join"."product_id" AS "product_id", "__kasbly_join"."position" AS "position", ' +
+        '"__kasbly_far"."url\\?" AS "url\\?" FROM (SELECT "product_id", "position", "media_id" FROM ' +
+        '"shop"."product_media" WHERE (hidden IS NOT TRUE)) AS "__kasbly_join" JOIN "shop"."media" AS ' +
+        '"__kasbly_far" ON "__kasbly_far"."id" = "__kasbly_join"."media_id") AS "__kasbly_through" ' +
+        'WHERE FALSE ORDER BY "position" ASC NULLS LAST, ("url\\?")::text ASC NULLS LAST',
+    );
+  });
+
+  it('matches a list filter against any of its values, escaping LIKE wildcards', async () => {
+    const whereRaw = vi.fn();
+    const builder: Record<string, unknown> = {
+      select: vi.fn(() => builder),
+      whereRaw: vi.fn((sql: string, bindings?: unknown[]) => {
+        whereRaw(sql, bindings);
+        return builder;
+      }),
+      orderByRaw: vi.fn(() => builder),
+      limit: vi.fn(() => builder),
+      offset: vi.fn().mockResolvedValue([]),
+    };
+    knexMock.mockReturnValueOnce({
+      raw: rawMock,
+      on: onMock,
+      from: vi.fn(() => builder),
+    } as never);
+    const adapter = new PostgresAdapter(createDatabaseConfig());
+    await adapter.connect();
+
+    await adapter.query(
+      'products',
+      [{ column: 'SELECT name AS value FROM tags', operator: 'ANY ILIKE', value: '50%' }],
+      { page: 1, pageSize: 10, skipCount: true },
+      { column: 'id', direction: 'desc' },
+    );
+
+    expect(whereRaw).toHaveBeenCalledWith(
+      `EXISTS (SELECT 1 FROM (SELECT name AS value FROM tags) AS "__kasbly_any" WHERE "__kasbly_any".value ILIKE ? ESCAPE '\\')`,
+      ['50\\%'],
+    );
+  });
+});
