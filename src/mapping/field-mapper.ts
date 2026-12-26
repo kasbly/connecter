@@ -7,6 +7,7 @@ import {
   type UnknownStatusPolicy,
 } from '../config/config.types.js';
 import { toPublishedInstantText } from './instant-text.js';
+import { isTranslatedColumn, pickTranslation } from './translated-text.js';
 import { z } from 'zod';
 
 export interface ConnectorInventoryItem {
@@ -568,11 +569,38 @@ function resolveRawPrice(
   return notOnSale ? resolveColumnValue(row, fallback) : salePrice;
 }
 
-export function mapRowToInventoryItem(
+/** The row with each translation object replaced by the published language. */
+function translateRow(
   row: Record<string, unknown>,
+  config: InventoryResourceConfig,
+): Record<string, unknown> {
+  if (!config.translatedColumns?.length) return row;
+  return Object.fromEntries(
+    Object.entries(row).map(([name, value]) => [
+      name,
+      isTranslatedColumn(config, `"${name.replaceAll('"', '""')}"`)
+        ? pickTranslation(value, config.publishLanguage!)
+        : value,
+    ]),
+  );
+}
+
+function translateRelationRows(
+  rows: Record<string, unknown>[],
+  relation: RelationConfig,
+  language: string | undefined,
+): Record<string, unknown>[] {
+  const alias = relation.flatten;
+  if (!relation.translated || !alias || !language) return rows;
+  return rows.map((row) => ({ ...row, [alias]: pickTranslation(row[alias], language) }));
+}
+
+export function mapRowToInventoryItem(
+  sourceRow: Record<string, unknown>,
   config: InventoryResourceConfig,
   relationData: Map<string, Map<string, Record<string, unknown>[]>>,
 ): ConnectorInventoryItem {
+  const row = translateRow(sourceRow, config);
   const idValue = resolveColumnValue(row, config.idColumn);
   const externalId = String(idValue ?? '');
 
@@ -612,7 +640,11 @@ export function mapRowToInventoryItem(
     for (const [relationName, relationConfig] of Object.entries(config.relations)) {
       const relData = relationData.get(relationName);
       const referenceValue = resolveColumnValue(row, relationConfig.referenceKey);
-      const relRows = relData?.get(String(referenceValue)) ?? [];
+      const relRows = translateRelationRows(
+        relData?.get(String(referenceValue)) ?? [],
+        relationConfig,
+        config.publishLanguage,
+      );
 
       if (relationConfig.imageUrlField) {
         for (const relationRow of relRows) {
@@ -704,7 +736,8 @@ export function mapRowToInventoryItem(
     status: config.fields['status']
       ? resolveEmittedStatus(fields['status'], config)
       : UNMAPPED_STATUS_FALLBACK,
-    images,
+    // A cover key and a gallery relation can both reach the same photo.
+    images: [...new Set(images)],
     attributes,
     updatedAt,
   };

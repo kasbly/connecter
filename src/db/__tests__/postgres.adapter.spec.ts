@@ -17,6 +17,7 @@ import type { QueryCondition, SortOptions } from '../adapter.interface.js';
 import { buildQuery } from '../../mapping/query-builder.js';
 import { isoTextInstantExpression, isTextColumnExpression } from '../../mapping/instant-text.js';
 import { safeNumericRangeExpression } from '../../mapping/numeric-range.js';
+import { arabicFoldFor } from '../../mapping/search-fold.js';
 import {
   getMappedImageValues,
   mapRowToInventoryItem,
@@ -40,16 +41,43 @@ function foldedStatusPredicate(
   return `${statusValueCaseFoldSql(`btrim(${column}::text, ${STATUS_BTRIM_CHARS_SQL})`)} ${operator} (${placeholders})`;
 }
 
-const { knexMock, rawMock, onMock } = vi.hoisted(() => {
-  const rawMock = vi.fn().mockResolvedValue(undefined);
-  const onMock = vi.fn();
-  const knexMock = vi.fn(() => ({
-    raw: rawMock,
-    on: onMock,
-    destroy: vi.fn().mockResolvedValue(undefined),
-  }));
-  return { knexMock, rawMock, onMock };
-});
+/** The `LIKE` predicate for `term`; with no term, the health probe's every-fold form. */
+function textMatch(expression: string, term?: string): string {
+  const fold = arabicFoldFor(term);
+  if (!fold) return `${expression} ILIKE ? ESCAPE '\\'`;
+  return `${fold(expression)} ILIKE (SELECT ${fold('?::text')}) ESCAPE '\\'`;
+}
+
+/** Shows each encoding-guarded constant as the UTF8 text it decodes to. */
+function readableFold(sql: string): string {
+  return sql.replace(
+    /CASE WHEN getdatabaseencoding\(\).*?decode\('([0-9a-f]+)'.*?ELSE '' END/g,
+    (_match, hex: string) => `'${Buffer.from(hex, 'hex').toString('utf8')}'`,
+  );
+}
+
+const { knexMock, rawMock, onMock, transactionMock, localSettingMock, fakeTransaction } =
+  vi.hoisted(() => {
+    const rawMock = vi.fn().mockResolvedValue(undefined);
+    const onMock = vi.fn();
+    const localSettingMock = vi.fn().mockResolvedValue(undefined);
+    // `SET LOCAL` statements are recorded apart so `rawMock` sees only reads.
+    const fakeTransaction = (raw: (...args: unknown[]) => unknown) =>
+      vi.fn(async (run: (trx: unknown) => unknown, _config?: unknown) =>
+        run({
+          raw: (...args: unknown[]) =>
+            String(args[0]).startsWith('SET LOCAL') ? localSettingMock(...args) : raw(...args),
+        }),
+      );
+    const transactionMock = fakeTransaction(rawMock);
+    const knexMock = vi.fn(() => ({
+      raw: rawMock,
+      on: onMock,
+      transaction: transactionMock,
+      destroy: vi.fn().mockResolvedValue(undefined),
+    }));
+    return { knexMock, rawMock, onMock, transactionMock, localSettingMock, fakeTransaction };
+  });
 
 vi.mock('knex', () => ({ default: knexMock }));
 
@@ -288,7 +316,7 @@ describe('PostgresAdapter searchable-column probe', () => {
 
     expect(rawMock).toHaveBeenCalledTimes(1);
     expect(rawMock).toHaveBeenCalledWith(
-      'SELECT 1 FROM "public"."cars" WHERE FALSE AND ((make)::text ILIKE ? ESCAPE \'\\\' OR ("tags")::text ILIKE ? ESCAPE \'\\\') AND (published = true)',
+      `SELECT 1 FROM "public"."cars" WHERE FALSE AND (${textMatch('(make)::text')} OR ${textMatch('("tags")::text')}) AND (published = true)`,
       ['%\\\\0probe%', '%\\\\0probe%'],
     );
   });
@@ -306,7 +334,7 @@ describe('PostgresAdapter searchable-column probe', () => {
     });
 
     expect(rawMock).toHaveBeenCalledWith(
-      'SELECT 1 FROM "catalog"."products" WHERE FALSE AND ((sku)::text ILIKE ? ESCAPE \'\\\')',
+      `SELECT 1 FROM "catalog"."products" WHERE FALSE AND (${textMatch('(sku)::text')})`,
       ['%\\\\0probe%'],
     );
   });
@@ -334,7 +362,7 @@ describe('PostgresAdapter searchable-column probe', () => {
     });
 
     expect(rawMock).toHaveBeenCalledWith(
-      "SELECT 1 FROM \"public\".\"cars\" WHERE FALSE AND ((make)::text ILIKE ? ESCAPE '\\' OR fuel::text ILIKE ? ESCAPE '\\' OR status::text ILIKE ? ESCAPE '\\')",
+      `SELECT 1 FROM "public"."cars" WHERE FALSE AND (${textMatch('(make)::text')} OR ${textMatch('fuel::text')} OR ${textMatch('status::text')})`,
       ['%\\\\0probe%', '%\\\\0probe%', '%\\\\0probe%'],
     );
   });
@@ -352,7 +380,7 @@ describe('PostgresAdapter searchable-column probe', () => {
     });
 
     expect(rawMock).toHaveBeenCalledWith(
-      'SELECT 1 FROM "public"."cars" WHERE FALSE AND (fuel::text ILIKE ? ESCAPE \'\\\')',
+      `SELECT 1 FROM "public"."cars" WHERE FALSE AND (${textMatch('fuel::text')})`,
       ['%\\\\0probe%'],
     );
   });
@@ -393,7 +421,7 @@ describe('PostgresAdapter searchable-column probe', () => {
     });
 
     expect(rawMock).toHaveBeenCalledWith(
-      'SELECT 1 FROM "public"."cars" WHERE FALSE AND ((make)::text ILIKE ? ESCAPE \'\\\') AND (metadata \\? \'published\')',
+      `SELECT 1 FROM "public"."cars" WHERE FALSE AND (${textMatch('(make)::text')}) AND (metadata \\? 'published')`,
       ['%\\\\0probe%'],
     );
   });
@@ -504,34 +532,90 @@ describe('PostgresAdapter distinct status probe', () => {
   });
 });
 
-describe('PostgresAdapter statement timeout', () => {
+describe('PostgresAdapter read-only transactions (#44689)', () => {
   beforeEach(() => {
     knexMock.mockClear();
-    rawMock.mockClear();
+    rawMock.mockReset().mockResolvedValue({ rows: [] });
+    transactionMock.mockClear();
+    localSettingMock.mockClear();
   });
 
-  it('sets the configured statement timeout on every new pool connection', async () => {
-    await new PostgresAdapter(createDatabaseConfig({ statementTimeoutMs: 2_500 })).connect();
+  type AfterCreate = (
+    connection: { query: (sql: string) => void },
+    done: (error: unknown) => void,
+  ) => void;
 
-    type AfterCreate = (
-      connection: { query: (sql: string, callback: (error: unknown) => void) => void },
-      done: (error: unknown) => void,
-    ) => void;
+  it('leaves no session setting on a new pool connection', async () => {
+    await new PostgresAdapter(createDatabaseConfig()).connect();
+
     const knexConfig = Reflect.get(knexMock.mock.calls[0] ?? [], 0) as {
       pool: { afterCreate: AfterCreate };
+      searchPath?: unknown;
     };
-    const query = vi.fn((_sql: string, callback: (error: unknown) => void) => callback(null));
+    const query = vi.fn();
     const done = vi.fn();
 
     knexConfig.pool.afterCreate({ query }, done);
 
-    expect(query).toHaveBeenNthCalledWith(
-      1,
-      'SET default_transaction_read_only = ON',
-      expect.any(Function),
-    );
-    expect(query).toHaveBeenNthCalledWith(2, 'SET statement_timeout = 2500', done);
+    expect(query).not.toHaveBeenCalled();
     expect(done).toHaveBeenCalledWith(null);
+    expect(knexConfig.searchPath).toBeUndefined();
+  });
+
+  it('runs every read in its own read-only transaction with a local timeout', async () => {
+    const adapter = new PostgresAdapter(
+      createDatabaseConfig({ statementTimeoutMs: 2_500, pool: { min: 1, max: 5 } }),
+    );
+
+    await adapter.connect();
+    await adapter.healthCheck();
+    await adapter.distinctValues({ table: 'cars', column: 'status', scanLimit: 10, limit: 5 });
+    await adapter.probeSearchableColumns({ table: 'cars', columns: ['title'], probeTerm: 'x' });
+    await adapter.queryRelation({
+      table: 'images',
+      foreignKey: 'car_id',
+      fields: { url: 'url' },
+      parentIds: [],
+    });
+    await adapter.queryRelation({
+      table: 'images',
+      foreignKey: 'car_id',
+      fields: { url: 'url' },
+      parentIds: ['1'],
+    });
+    await adapter.introspect();
+
+    expect(rawMock).toHaveBeenCalledTimes(7);
+    expect(transactionMock).toHaveBeenCalledTimes(7);
+    for (const [, config] of transactionMock.mock.calls) {
+      expect(config).toEqual({ readOnly: true });
+    }
+    expect(localSettingMock.mock.calls).toEqual(
+      Array.from({ length: 7 }, () => ['SET LOCAL statement_timeout = 2500']),
+    );
+  });
+
+  it('retries an uncoercible relation id in a new transaction and keeps the error', async () => {
+    const adapter = new PostgresAdapter(createDatabaseConfig());
+    await adapter.connect();
+    const uncoercible = Object.assign(new Error('invalid input syntax'), { code: '22P02' });
+    const denied = Object.assign(new Error('permission denied'), { code: '42501' });
+    rawMock.mockRejectedValueOnce(uncoercible).mockRejectedValueOnce(denied);
+    transactionMock.mockImplementationOnce(async (run) => {
+      // A failed ROLLBACK rejects with its own error.
+      await Promise.resolve(run({ raw: rawMock })).catch(() => {});
+      throw new Error('rollback failed');
+    });
+
+    await expect(
+      adapter.queryRelation({
+        table: 'images',
+        foreignKey: 'car_id',
+        fields: { url: 'url' },
+        parentIds: ['DRAFT-99'],
+      }),
+    ).rejects.toBe(denied);
+    expect(transactionMock).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -809,7 +893,7 @@ describe('PostgresAdapter relation ordering', () => {
 
   function createAdapterForRelationQuery() {
     const adapter = new PostgresAdapter(createDatabaseConfig());
-    (adapter as unknown as { db: { raw: typeof rawMock } }).db = { raw: rawMock };
+    (adapter as unknown as { db: object }).db = { raw: rawMock, transaction: transactionMock };
     return adapter;
   }
 
@@ -1171,8 +1255,16 @@ function createRecordingKnex(options: { dataRows: Record<string, unknown>[]; cou
       return compiled.method === 'first' ? rows[0] : rows;
     },
   });
+  // Knex's own `transaction` is read-only and would open a real connection.
+  const recording = {
+    raw: db.raw.bind(db),
+    from: db.from.bind(db),
+    count: db.count.bind(db),
+    on: db.on.bind(db),
+    transaction: fakeTransaction((...args) => db.raw(args[0] as string, args[1] as never)),
+  } as unknown as typeof db;
 
-  return { db, captured };
+  return { db: recording, captured };
 }
 
 async function runListQuery(options: {
@@ -1409,8 +1501,9 @@ describe('PostgresAdapter list count (#17420)', () => {
 
     const { countQuery, dataQuery } = await runListQuery({ count: 1, conditions });
 
-    expect(dataQuery.sql).toContain(`color::text ILIKE ? ESCAPE '\\'`);
-    expect(countQuery.sql).toContain(`color::text ILIKE ? ESCAPE '\\'`);
+    const match = textMatch('color::text', String.raw`50%_off\white`);
+    expect(dataQuery.sql).toContain(match);
+    expect(countQuery.sql).toContain(match);
     expect(dataQuery.bindings[0]).toBe(String.raw`50\%\_off\\white`);
     expect(countQuery.bindings[0]).toBe(String.raw`50\%\_off\\white`);
   });
@@ -2033,8 +2126,9 @@ describe('PostgresAdapter list count (#17420)', () => {
 
     const { countQuery, dataQuery } = await runListQuery({ count: 1, conditions });
 
-    expect(countQuery.sql).toContain(`(title)::text ILIKE ? ESCAPE '\\'`);
-    expect(dataQuery.sql).toContain(`(title)::text ILIKE ? ESCAPE '\\'`);
+    const match = textMatch('(title)::text', String.raw`50%_off\sale`);
+    expect(countQuery.sql).toContain(match);
+    expect(dataQuery.sql).toContain(match);
     expect(countQuery.bindings[0]).toBe(String.raw`%50\%\_off\\sale%`);
     expect(dataQuery.bindings[0]).toBe(String.raw`%50\%\_off\\sale%`);
   });
@@ -2314,8 +2408,10 @@ describe('PostgresAdapter `?` in a mapped column name (#36834)', () => {
     const [sql, bindings] = rawMock.mock.calls[0] as [string, string[]];
     const wire = wireSql(sql, bindings);
     expect(wire.count).toBe(2);
-    expect(wire.sql).toContain('("Notes?")::text ILIKE $1');
-    expect(wire.sql).toContain('"In Stock?"::text ILIKE $2');
+    expect(wire.sql).toContain('("Notes?")::text, ');
+    expect(wire.sql).toContain('"In Stock?"::text, ');
+    expect(wire.sql).toContain('$1::text');
+    expect(wire.sql).toContain('$2::text');
     expect(wire.sql).toContain('btrim("Power?"::text, ');
   });
 
@@ -2529,12 +2625,14 @@ describe('PostgresAdapter join tables (#44472)', () => {
       }),
       orderByRaw: vi.fn(() => builder),
       limit: vi.fn(() => builder),
-      offset: vi.fn().mockResolvedValue([]),
+      offset: vi.fn(() => builder),
+      transacting: vi.fn().mockResolvedValue([]),
     };
     knexMock.mockReturnValueOnce({
       raw: rawMock,
       on: onMock,
       from: vi.fn(() => builder),
+      transaction: transactionMock,
     } as never);
     const adapter = new PostgresAdapter(createDatabaseConfig());
     await adapter.connect();
@@ -2547,8 +2645,86 @@ describe('PostgresAdapter join tables (#44472)', () => {
     );
 
     expect(whereRaw).toHaveBeenCalledWith(
-      `EXISTS (SELECT 1 FROM (SELECT name AS value FROM tags) AS "__kasbly_any" WHERE "__kasbly_any".value ILIKE ? ESCAPE '\\')`,
+      `EXISTS (SELECT 1 FROM (SELECT name AS value FROM tags) AS "__kasbly_any" WHERE ${textMatch('"__kasbly_any".value::text', '50%')})`,
       ['50\\%'],
     );
+  });
+});
+
+describe('PostgresAdapter Arabic spelling folding (#44693)', () => {
+  const search = (term: string) =>
+    runListQuery({
+      count: 1,
+      conditions: [{ column: 'title', operator: 'ILIKE', value: term, _group: term }],
+      baseFilter: 'published = true',
+    });
+
+  const MARKS =
+    "'[\u0640\u064B\u064C\u064D\u064E\u064F\u0650\u0651\u0652\u0653\u0654\u0655\u0670]'";
+
+  it('folds alef forms, taa marbuta and vowel marks on the column and the term alike', async () => {
+    const { dataQuery, countQuery } = await search('\u0633\u0627\u0639\u0647'); // ساعه
+
+    const fold = (input: string) =>
+      `replace(replace(replace(replace(replace(regexp_replace(${input}, ${MARKS}, '', 'g'), ` +
+      `'أ', 'ا'), 'إ', 'ا'), 'آ', 'ا'), '\u0671', 'ا'), 'ة', 'ه')`;
+    const expected = `${fold('(title)::text')} ILIKE (SELECT ${fold('?::text')}) ESCAPE '\\'`;
+    expect(readableFold(dataQuery.sql)).toContain(expected);
+    expect(readableFold(countQuery.sql)).toContain(expected);
+    expect(dataQuery.bindings[0]).toBe('%ساعه%');
+  });
+
+  it('folds alef maqsura, and Arabic and Persian forms of only the digits searched', async () => {
+    const { dataQuery } = await search('\u064A15'); // ي15
+
+    const fold = (input: string) =>
+      `replace(replace(replace(replace(replace(regexp_replace(${input}, ${MARKS}, '', 'g'), ` +
+      `'ى', 'ي'), '\u0661', '1'), '\u06F1', '1'), '\u0665', '5'), '\u06F5', '5')`;
+    // The Latin-digit term holds one Arabic letter, so marks are folded too.
+    expect(readableFold(dataQuery.sql)).toContain(
+      `${fold('(title)::text')} ILIKE (SELECT ${fold('?::text')})`,
+    );
+  });
+
+  it.each(['sonata', '\u0640'])('compares %j as typed, with plain ILIKE', async (term) => {
+    const { dataQuery } = await search(term);
+
+    expect(dataQuery.sql).toContain(`(title)::text ILIKE ? ESCAPE '\\'`);
+    expect(dataQuery.sql).not.toContain('replace(');
+  });
+
+  // A literal Arabic constant, or `chr()` of its code point, raises on a
+  // database whose encoding cannot hold it.
+  it('writes no Arabic text into the SQL and guards every constant by encoding', async () => {
+    const { dataQuery } = await search('\u0623\u0628\u064A\u0629\u0661\u0665');
+
+    expect(dataQuery.sql).not.toMatch(/[\u0600-\u06FF]|chr\(/);
+    expect(readableFold(dataQuery.sql)).not.toContain('convert_from');
+    expect(dataQuery.sql).toContain(`getdatabaseencoding() IN ('UTF8', 'WIN1256', 'ISO_8859_6')`);
+  });
+
+  it('folds a string filter like a search term', async () => {
+    const value = '\u0627\u062D\u0645\u0631'; // احمر
+    const { dataQuery } = await runListQuery({
+      count: 1,
+      conditions: [{ column: 'color', operator: '=', value }],
+    });
+
+    expect(dataQuery.sql).toContain(textMatch('color::text', value));
+    expect(dataQuery.sql).toContain('replace(');
+    expect(dataQuery.bindings[0]).toBe(value);
+  });
+
+  it('probes the same expression a search using every fold runs', async () => {
+    const { dataQuery } = await search('\u0627\u0647\u064A0123456789');
+    const adapter = new PostgresAdapter(createDatabaseConfig());
+    await adapter.connect();
+    rawMock.mockClear();
+
+    await adapter.probeSearchableColumns({ table: 'cars', columns: ['title'], probeTerm: 'x' });
+
+    const probeSql = String(rawMock.mock.calls[0]?.[0]);
+    const probed = probeSql.slice(probeSql.indexOf('AND (') + 'AND ('.length, -1);
+    expect(dataQuery.sql).toContain(probed);
   });
 });

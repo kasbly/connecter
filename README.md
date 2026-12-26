@@ -104,6 +104,60 @@ relations:
 
 In such a relation `filter` applies to the join table's rows.
 
+#### Variants (sizes, colours)
+
+When prices live in a variants table (`product_variants.price`) and names live in the
+table it points at (`products.title`), neither table works as the inventory table. The
+variants table would publish one listing per variant, called "S" or "L", and the
+products table has no price to choose.
+
+When you pick either one, setup says so and prints a `CREATE VIEW` for your own tables,
+like this one:
+
+```sql
+CREATE VIEW "public"."products_listings" AS
+SELECT
+  p."id",
+  p."title",
+  v."price",
+  v."in_stock",
+  p."description",
+  p."status",
+  v."options"
+FROM "public"."products" AS p
+JOIN (
+  SELECT
+    "product_id",
+    COALESCE(MIN("price") FILTER (WHERE "inventory_quantity" > 0), MIN("price")) AS "price",
+    COALESCE(BOOL_OR("inventory_quantity" > 0), FALSE) AS "in_stock",
+    ARRAY_AGG(DISTINCT "title"::text) FILTER (WHERE "inventory_quantity" > 0) AS "options"
+  FROM "public"."product_variants"
+  WHERE "price" IS NOT NULL
+  GROUP BY "product_id"
+) AS v ON v."product_id" = p."id";
+
+GRANT SELECT ON "public"."products_listings" TO "your_connector_user";
+```
+
+Run it as the owner of the tables, then run `npm run setup` again and choose the view.
+
+- Each product is one listing at its lowest in-stock variant price, and price filters and
+  sorting use that price. A product with nothing in stock keeps its lowest price and has
+  `in_stock = false`, so the "Only expose in-stock items?" answer decides whether it is
+  listed.
+- The product's name, description and status apply. Products without a priced variant
+  are left out.
+- Tick `options` (and `sizes` or `colors`, when the view has them) as attributes.
+- Read the view before running it. It does not know your own rules (backorders, hidden
+  variant states), and it compares prices as numbers, so all variants of a product must
+  use one currency.
+- A view has no foreign keys. Join brand or category names into the view, and add a photo
+  table at the related-table question.
+
+Setup recognises a variants table by a single-column foreign key and a name ending in
+`variants`, `variations`, `skus`, `_sizes` or `_options` that matches the parent
+(`product_variants` for `products`). For other names, write a view like this yourself.
+
 #### Status tables
 
 A status held in its own table (`products.status_id` → `statuses.id`) is mapped as the
@@ -494,6 +548,30 @@ temporarily while a valid CA bundle is configured.
 | `'"makeEn"'` | Case-sensitive column | `SELECT "makeEn" ...`         |
 | `"'KRW'"`    | Literal string value  | Returns `"KRW"` for every row |
 
+### Translated Names (JSON by Language)
+
+Some shops keep every language in one `json`/`jsonb` column, such as
+`{"ar": "حذاء رياضي", "en": "Running shoe"}` (Laravel's translatable models do this).
+Setup samples the JSON columns, offers the ones whose keys are two-letter language codes
+for the title, category, description and lookup names, and asks which language to
+publish. A JSON column it cannot use is named with the reason. By hand:
+
+```yaml
+publishLanguage: 'ar'
+translatedColumns: ['"name"', '"description"'] # columns of the inventory table
+fields:
+  title: '"name"'
+  description: '"description"'
+relations:
+  categories__category_id:
+    # … a lookup or join table relation, as described above
+    translated: true # its `flatten` column is translated too
+```
+
+The listing, the text filters and sorting by title read `publishLanguage`; when that
+text is empty, the first other language (by code) is used. `search` matches every stored
+language. A JSON path such as `name->>'ar'` is not a supported column value.
+
 ### Sale and Regular Price
 
 A shop that fills `sale_price` only while an item is on sale maps that column as the price and
@@ -576,12 +654,25 @@ rather than comparing the Kasbly token against your status column.
 
 ### Filter Types
 
-| Type     | Operator | Use case                                              |
-| -------- | -------- | ----------------------------------------------------- |
-| `string` | `=`      | Exact match, case-insensitive (make, color, fuelType) |
-| `number` | `=`      | Exact numeric match (year)                            |
-| `gte`    | `>=`     | Range lower bound (minPrice, minYear)                 |
-| `lte`    | `<=`     | Range upper bound (maxPrice, maxYear)                 |
+| Type     | Operator | Use case                                       |
+| -------- | -------- | ---------------------------------------------- |
+| `string` | `=`      | Exact match, ignoring case and Arabic spelling |
+| `number` | `=`      | Exact numeric match (year)                     |
+| `gte`    | `>=`     | Range lower bound (minPrice, minYear)          |
+| `lte`    | `<=`     | Range upper bound (maxPrice, maxYear)          |
+
+### Arabic spelling
+
+`search` and `string` filters treat the ways one Arabic word is typed as the same
+word: alef with or without hamza (أ إ آ ا), final ة and ه, ى and ي, vowel marks,
+tatweel, and Arabic, Persian and Western digits. «ساعه» finds «ساعة», and `15`
+finds `١٥`. This uses built-in PostgreSQL functions, so there is no extension to
+install and your data is not changed. It needs a `UTF8` database; `WIN1256` and
+`ISO_8859_6` databases fold the letters and marks, and other encodings compare
+the text as stored.
+
+A search that needs folding cannot use an index on the raw column, such as a
+`pg_trgm` index.
 
 ## Environment Variables
 
@@ -741,11 +832,33 @@ npm run validate
 
 ## Security
 
-- **Bounded read-only database access** — read-only mode and a configurable query timeout are enforced at the connection pool level
+- **Bounded read-only database access** — every read, in setup and at runtime, runs in its own `READ ONLY` transaction with a `SET LOCAL` statement timeout (configurable at runtime). No session-level setting is left on the connection, so this also holds behind a pooler in transaction mode (PgBouncer)
 - **API key authentication** — timing-safe comparison on every request (except `/health`)
 - **Rate limiting** — configurable per-IP request limits, keyed on the real client IP (see below)
 - **No SQL/stack trace exposure** — errors return generic messages to clients
 - **Audit trail** — every API request logged with timestamp, method, query, response time, and client IP
+
+### Use a dedicated read-only database user
+
+Do not give the connector your application's database user. Create one that can only `SELECT`
+the catalog tables and views you publish, then enter it in `npm run setup`:
+
+```sql
+CREATE ROLE kasbly_connector LOGIN PASSWORD 'choose-a-strong-password';
+GRANT CONNECT ON DATABASE your_database TO kasbly_connector;
+GRANT USAGE ON SCHEMA public TO kasbly_connector;
+-- Every table or view the inventory reads, including photo, lookup, and join tables
+GRANT SELECT ON public.products, public.product_images TO kasbly_connector;
+```
+
+Repeat the schema and table grants for each schema you read from. PgBouncer keeps a separate
+server pool per database and user, so a dedicated user also keeps the connector's connections
+apart from your application's.
+
+Connector versions that set read-only mode per session could leave it on pooled server
+connections, where your application then failed with `cannot execute INSERT in a read-only
+transaction`. After updating, have the pooler close those connections (`RECONNECT` in the
+PgBouncer admin console, or restart the pooler).
 
 ### Client IP and trusted proxies
 

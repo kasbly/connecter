@@ -1,4 +1,5 @@
 import knex, { type Knex } from 'knex';
+import { readInTransaction } from '../db/read-only.js';
 
 export const SETUP_STATEMENT_TIMEOUT_MS = 10_000;
 
@@ -91,6 +92,8 @@ export interface IntrospectedColumn {
   isEnum?: boolean;
   nullable: boolean;
   isPrimaryKey: boolean;
+  /** Set for a JSON column sampled as one object per value, keyed by language. */
+  translationLanguages?: string[];
 }
 
 export interface ForeignKeyInfo {
@@ -159,8 +162,14 @@ export function isTlsRequiredError(error: unknown): boolean {
   );
 }
 
+/** What setup may do with the merchant's database: read it, then close the pool. */
+export interface SetupDatabase {
+  raw<T = unknown>(sql: string, bindings?: readonly Knex.RawBinding[]): Promise<T>;
+  destroy(): Promise<void>;
+}
+
 export async function introspectDatabase(options: DbConnectOptions): Promise<{
-  db: Knex;
+  db: SetupDatabase;
   result: IntrospectionResult;
   retriedWithTls: boolean;
 }> {
@@ -187,38 +196,38 @@ export async function introspectDatabase(options: DbConnectOptions): Promise<{
   return { db, result: { tables, foreignKeys }, retriedWithTls };
 }
 
-function createDatabaseClient(options: DbConnectOptions): Knex {
-  // Pin the search path to the schema the operator selected so an unqualified table
-  // reference anywhere in setup resolves against it instead of failing (or, worse,
-  // silently reading a same-named table in public).
-  const searchPath = options.schema?.trim() || 'public';
-
-  return knex({
+function createDatabaseClient(options: DbConnectOptions): SetupDatabase {
+  const pool = knex({
     client: options.type === 'postgres' ? 'pg' : 'mysql2',
     connection: createDatabaseConnectionOptions(options),
-    ...(options.type === 'postgres'
-      ? {
-          searchPath: [searchPath],
-          pool: {
-            afterCreate: (
-              conn: { query: (sql: string, cb: (err: unknown) => void) => void },
-              done: (err: unknown) => void,
-            ) => {
-              conn.query('SET default_transaction_read_only = ON', (err) => {
-                if (err) {
-                  done(err);
-                  return;
-                }
-                conn.query(`SET statement_timeout = ${SETUP_STATEMENT_TIMEOUT_MS}`, done);
-              });
-            },
-          },
-        }
-      : {}),
   });
+  if (options.type !== 'postgres') return pool;
+
+  // Pin the search path to the schema the operator selected so an unqualified table
+  // reference anywhere in setup resolves against it instead of failing (or, worse,
+  // silently reading a same-named table in public). Knex's `searchPath` option is a
+  // session-level SET, so it is applied per transaction here instead.
+  const searchPath = options.schema?.trim() || 'public';
+  const localSettings = [
+    `statement_timeout = ${SETUP_STATEMENT_TIMEOUT_MS}`,
+    `search_path TO "${searchPath.replaceAll('"', '""')}"`,
+  ];
+
+  return {
+    raw: <T>(sql: string, bindings?: readonly Knex.RawBinding[]) =>
+      readInTransaction(
+        pool,
+        localSettings,
+        (trx) => (bindings ? trx.raw(sql, bindings) : trx.raw(sql)) as PromiseLike<T>,
+      ),
+    destroy: () => pool.destroy(),
+  };
 }
 
-export async function introspectTables(db: Knex, schema: string): Promise<IntrospectedTable[]> {
+export async function introspectTables(
+  db: SetupDatabase,
+  schema: string,
+): Promise<IntrospectedTable[]> {
   // information_schema filters by privilege; the catalogs do not, so check
   // SELECT on each materialized view. A column-level grant counts as readable.
   const tableRows = await db.raw<{
@@ -425,7 +434,10 @@ export async function introspectTables(db: Knex, schema: string): Promise<Intros
  * so a photo table in another schema can be chosen when adding a relation.
  * Falls back to the inventory schema when the catalogs cannot be read.
  */
-export async function listReadableSchemas(db: Knex, selectedSchema: string): Promise<string[]> {
+export async function listReadableSchemas(
+  db: SetupDatabase,
+  selectedSchema: string,
+): Promise<string[]> {
   try {
     const result = await db.raw<{ rows: { nspname: string }[] }>(
       `SELECT n.nspname
@@ -446,7 +458,7 @@ export async function listReadableSchemas(db: Knex, selectedSchema: string): Pro
   }
 }
 
-async function introspectForeignKeys(db: Knex, schema: string): Promise<ForeignKeyInfo[]> {
+async function introspectForeignKeys(db: SetupDatabase, schema: string): Promise<ForeignKeyInfo[]> {
   // Read from the PostgreSQL catalogs instead of information_schema. A foreign key's
   // local and referenced columns are paired positionally in pg_constraint.conkey /
   // confkey; information_schema.key_column_usage / constraint_column_usage carry no

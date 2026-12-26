@@ -48,6 +48,7 @@ import {
   suggestImageTypeColumn,
   suggestJoinColumn,
   suggestReferenceColumn,
+  hasListingKeyColumn,
   areJoinColumnsComparable,
   classifyRelationType,
   isTextColumn,
@@ -85,6 +86,7 @@ import {
 import { collectJoins, throughColumnsExist } from './joins.js';
 import { collectPublicUrls, formatPhotoAddressPreview } from './public-urls.js';
 import { collectPriceSettings, type PriceSettings } from './price-settings.js';
+import { adviseVariantLayout } from './variants.js';
 import {
   normalizeStatusValue,
   toStatusValueToken,
@@ -109,6 +111,7 @@ import {
 } from '../db/postgres.adapter.js';
 import { getDefaultSort } from '../mapping/query-builder.js';
 import { getUpdatedAtEpochPrompt, sampleUpdatedAtValue } from './updated-at-epoch.js';
+import { collectTranslationSettings, markTranslatedColumns } from './translated-columns.js';
 
 interface DatabaseTlsSettings {
   enabled: boolean;
@@ -160,6 +163,7 @@ interface MappingColumn {
   isPrimaryKey?: boolean;
   /** A status-named key into a table of status names; any key type can hold it. */
   isStatusLookup?: boolean;
+  translationLanguages?: string[];
 }
 
 function isListingIdLikeColumn(column: string | MappingColumn): boolean {
@@ -205,6 +209,7 @@ function isCompatibleFieldColumn(field: FieldMappingTarget, column: MappingColum
     field === 'category' ||
     field === 'description'
   ) {
+    if (column.translationLanguages && field !== 'currency') return true;
     return isTextColumn(column) || column.isEnum === true || /(xml|enum)/.test(normalizedType);
   }
 
@@ -839,8 +844,13 @@ async function collectConfiguredRelation(options: {
     usedPublishedNames,
   } = options;
 
+  // Several listing columns can point at one photo table, and a lookup may
+  // already own `table__column`.
   const relationName =
-    existingRelationName ?? `${suggestion.table}__${suggestion.foreignKeyColumn}`;
+    existingRelationName ??
+    (suggestion.fromListing
+      ? `${suggestion.table}__${suggestion.toColumn}_photos`
+      : `${suggestion.table}__${suggestion.foreignKeyColumn}`);
 
   const saved = readSavedRelation(existingRelation, relTable.columns);
   const relationType = saved.relationType ?? suggestion.relationType;
@@ -1320,6 +1330,28 @@ export async function runWizard(): Promise<void> {
     throw new Error(message);
   }
 
+  const variantStop = await adviseVariantLayout({
+    selectedTable: selectedTableName,
+    tables: result.tables,
+    foreignKeys: result.foreignKeys,
+    schema: selectedSchema,
+    dbUser,
+    savedTable: existingConfig?.resources.inventory.table,
+    quote: quoteIfNeeded,
+  });
+  if (variantStop) {
+    await db.destroy();
+    throw new Error(variantStop);
+  }
+
+  await markTranslatedColumns({
+    db,
+    schema: selectedSchema,
+    mainTable: selectedTableName,
+    tables: result.tables,
+    foreignKeys: result.foreignKeys,
+  });
+
   // Step 3: Field Mapping
   console.log('\nStep 3: Field Mapping');
   const suggestions = suggestFieldMappings(selectedTable.columns);
@@ -1704,15 +1736,21 @@ export async function runWizard(): Promise<void> {
   const searchSuggestions = suggestSearchableColumns(selectedTable.columns);
   const suggestedSearchNames = new Set(searchSuggestions.map((s) => s.columnName));
   const searchColumnChoices = selectedTable.columns
-    .filter((column) => isTextColumn(column) || isTagListColumn(column))
+    .filter(
+      (column) => isTextColumn(column) || isTagListColumn(column) || column.translationLanguages,
+    )
     .filter((column) => !column.isPrimaryKey || suggestedSearchNames.has(column.name))
     .map((c) => c.name);
   const mappedTitleColumn = selectedTable.columns.find(
-    (column) => isTextColumn(column) && quoteIfNeeded(column.name) === fieldMappings.title,
+    (column) =>
+      (isTextColumn(column) || column.translationLanguages) &&
+      quoteIfNeeded(column.name) === fieldMappings.title,
   )?.name;
 
   const mappedCategoryColumn = selectedTable.columns.find(
-    (column) => isTextColumn(column) && quoteIfNeeded(column.name) === fieldMappings.category,
+    (column) =>
+      (isTextColumn(column) || column.translationLanguages) &&
+      quoteIfNeeded(column.name) === fieldMappings.category,
   )?.name;
 
   let searchableColumns: string[] = [];
@@ -2000,15 +2038,29 @@ export async function runWizard(): Promise<void> {
             (relation.through !== undefined ||
               !relationSuggestions.some(
                 (suggestion) =>
+                  !suggestion.fromListing &&
                   suggestion.table === relation.table &&
                   suggestion.foreignKeyColumn === unquoteIdentifier(relation.foreignKey),
               )),
         )
         .map(([name, relation]) => relation.publishAs ?? name),
     ]);
+  // A photo table the listing points at stays in the manual picker when it also
+  // holds rows about listings (`default_image_id` plus a `product_id` gallery).
   const suggestedRelationTables = new Set(
-    relationSuggestions.map((suggestion) => suggestion.table),
+    relationSuggestions
+      .filter(
+        (suggestion) =>
+          !suggestion.fromListing ||
+          !hasListingKeyColumn(
+            selectedTableName,
+            result.tables.find((table) => table.name === suggestion.table)?.columns ?? [],
+          ),
+      )
+      .map((suggestion) => suggestion.table),
   );
+  const listingKeyRelationNames = new Set<string>();
+  const hasChildSuggestion = relationSuggestions.some((suggestion) => !suggestion.fromListing);
 
   const findExistingRelation = (table: string, foreignKey: string, relationSchema: string) =>
     Object.entries(sameTable ? (existingInventory.relations ?? {}) : {}).find(
@@ -2018,6 +2070,22 @@ export async function runWizard(): Promise<void> {
         relation.table === table &&
         unquoteIdentifier(relation.foreignKey) === foreignKey,
     );
+  // A relation saved as `media.id = products.id` while `products.image_id`
+  // points at media is the wrong-photos default of #44690: offer it corrected.
+  const findListingKeyRelation = ({ table, foreignKeyColumn, toColumn }: RelationSuggestion) => {
+    const saved = Object.entries(sameTable ? (existingInventory.relations ?? {}) : {}).filter(
+      ([name, relation]) =>
+        !askedRelationNames.has(name) &&
+        !relation.through &&
+        !relation.lookup &&
+        (relation.schema ?? selectedSchema) === selectedSchema &&
+        relation.table === table &&
+        unquoteIdentifier(relation.foreignKey) === foreignKeyColumn,
+    );
+    const referencing = (column: string) =>
+      saved.find(([, relation]) => unquoteIdentifier(relation.referenceKey) === column);
+    return referencing(toColumn) ?? referencing(idColumn);
+  };
   for (const suggestion of relationSuggestions) {
     const relTable = result.tables.find((t) => t.name === suggestion.table);
     if (!relTable || joins.replacedTables.has(suggestion.table)) continue;
@@ -2026,15 +2094,16 @@ export async function runWizard(): Promise<void> {
     // a matching existing key when rerunning setup, but default new relations to a
     // table+foreignKey key so accepting more than one relation — including two FKs
     // from the same child table (#26144) — cannot overwrite a previous one.
-    const existingRelationEntry = findExistingRelation(
-      suggestion.table,
-      suggestion.foreignKeyColumn,
-      selectedSchema,
-    );
+    const existingRelationEntry = suggestion.fromListing
+      ? findListingKeyRelation(suggestion)
+      : findExistingRelation(suggestion.table, suggestion.foreignKeyColumn, selectedSchema);
     if (existingRelationEntry) askedRelationNames.add(existingRelationEntry[0]);
 
+    const join = suggestion.fromListing
+      ? `${selectedTableName}.${suggestion.toColumn} -> ${suggestion.table}.${suggestion.foreignKeyColumn}`
+      : suggestion.foreignKeyColumn;
     const addRelation = await confirm({
-      message: `Add relation: ${suggestion.table} (${suggestion.relationType}, FK: ${suggestion.foreignKeyColumn})?`,
+      message: `Add relation: ${suggestion.table} (${suggestion.relationType}, FK: ${join})?`,
       default: Boolean(existingRelationEntry) || suggestion.confidence !== 'low',
     });
 
@@ -2051,7 +2120,9 @@ export async function runWizard(): Promise<void> {
         db,
         usedPublishedNames: getUsedPublishedNames(existingRelationEntry?.[0]),
       });
-      if (configured) relations[configured.name] = configured.relation;
+      if (!configured) continue;
+      relations[configured.name] = configured.relation;
+      if (suggestion.fromListing) listingKeyRelationNames.add(configured.name);
     }
   }
 
@@ -2060,19 +2131,19 @@ export async function runWizard(): Promise<void> {
   // stored that way can still be written as the same `relations:` shape.
   // Photos may live in another readable schema; first-time setup has to pick
   // that schema here, because YAML-only extra-schema lookup is a rerun path.
-  if (relationSuggestions.length === 0) {
+  if (!hasChildSuggestion && listingKeyRelationNames.size === 0) {
     console.log(EMPTY_RELATION_FK_HINT);
   }
 
   const readableSchemas = await listReadableSchemas(db, selectedSchema);
   const hasOtherSchemas = readableSchemas.some((schema) => schema !== selectedSchema);
 
-  let offerManualPicker = relationSuggestions.length === 0;
+  let offerManualPicker = !hasChildSuggestion;
   while (true) {
     const addedKeys = new Set(
-      Object.values(relations).map(
-        (relation) => `${relation.schema ?? selectedSchema}.${relation.table}`,
-      ),
+      Object.entries(relations)
+        .filter(([name]) => !listingKeyRelationNames.has(name))
+        .map(([, relation]) => `${relation.schema ?? selectedSchema}.${relation.table}`),
     );
     const remainingInventoryTables = result.tables.filter(
       (table) =>
@@ -2149,31 +2220,45 @@ export async function runWizard(): Promise<void> {
     if (!relTable) break;
 
     const suggestedFk = suggestJoinColumn(selectedTableName, idColumn, relTable.columns);
+    // Without a plausible column Enter skips the table, rather than taking the
+    // first column in the list (usually its `id`).
+    const noJoin = { name: 'None — do not add this table', value: SKIP_MANUAL_RELATION };
     const foreignKeyColumn = await select({
       message: `Which column on ${tableName} joins to ${selectedTableName}?`,
-      choices: relTable.columns.map((column) => ({
-        name: column.name === suggestedFk ? `${column.name} (suggested)` : column.name,
-        value: column.name,
-      })),
-      ...(suggestedFk ? { default: suggestedFk } : {}),
+      choices: [
+        ...(suggestedFk ? [] : [noJoin]),
+        ...relTable.columns.map((column) => ({
+          name: column.name === suggestedFk ? `${column.name} (suggested)` : column.name,
+          value: column.name,
+        })),
+      ],
+      default: suggestedFk ?? SKIP_MANUAL_RELATION,
     });
+    if (foreignKeyColumn === SKIP_MANUAL_RELATION) continue;
 
     const existingRelationEntry = findExistingRelation(tableName, foreignKeyColumn, relationSchema);
     if (existingRelationEntry) askedRelationNames.add(existingRelationEntry[0]);
 
     // The child column may join a non-id parent column (sku/permalink, #32166).
+    const suggestedReference = suggestReferenceColumn({
+      parentColumns: selectedTable.columns,
+      childColumn: foreignKeyColumn,
+      idColumn,
+      mainTable: selectedTableName,
+      childTable: relTable,
+      savedReference: existingRelationEntry
+        ? unquoteIdentifier(existingRelationEntry[1].referenceKey)
+        : undefined,
+    });
     const referenceColumn = await select({
       message: `Which column on ${selectedTableName} does ${tableName}.${foreignKeyColumn} match?`,
-      choices: selectedTable.columns.map(({ name }) => ({ name, value: name })),
-      default: suggestReferenceColumn({
-        parentColumns: selectedTable.columns,
-        childColumn: foreignKeyColumn,
-        idColumn,
-        savedReference: existingRelationEntry
-          ? unquoteIdentifier(existingRelationEntry[1].referenceKey)
-          : undefined,
-      }),
+      choices: [
+        ...(suggestedReference ? [] : [noJoin]),
+        ...selectedTable.columns.map(({ name }) => ({ name, value: name })),
+      ],
+      default: suggestedReference ?? SKIP_MANUAL_RELATION,
     });
+    if (referenceColumn === SKIP_MANUAL_RELATION) continue;
 
     const suggestion: RelationSuggestion = {
       table: tableName,
@@ -2410,6 +2495,18 @@ export async function runWizard(): Promise<void> {
     hasPhotos,
     hasListingUrls: hasListingUrlAttribute,
   });
+  const translations = await collectTranslationSettings({
+    mainTable: selectedTable,
+    tables: result.tables,
+    mapping: {
+      fields: fieldMappings as Record<string, string>,
+      attributes,
+      searchableColumns: searchableColumns.map(quoteIfNeeded),
+      filterableColumns,
+    },
+    relations,
+    savedLanguage: existingInventory?.publishLanguage,
+  });
 
   const config = {
     ...existingConfig,
@@ -2467,6 +2564,7 @@ export async function runWizard(): Promise<void> {
         ...(updatedAtColumn ? { updatedAtColumn: quoteIfNeeded(updatedAtColumn) } : {}),
         ...(updatedAtEpoch ? { updatedAtEpoch } : {}),
         ...publicUrls,
+        ...translations,
         fields,
         ...priceSettings,
         ...(statusValues ? { statusValues } : {}),

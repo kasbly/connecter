@@ -86,6 +86,8 @@ export interface SortOptions {
    * sort column itself, which is already unique.
    */
   tiebreaker?: string;
+  /** The column holds translation objects; sort by the text this language publishes. */
+  translationLanguage?: string;
 }
 
 export interface QueryResult {

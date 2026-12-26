@@ -17,6 +17,12 @@ import {
   wholePriceExpression,
 } from './numeric-range.js';
 import { throughRelationSource } from './through-relation.js';
+import {
+  allTranslationsTextSql,
+  isTranslatedColumn,
+  resolvedColumnName,
+  translatedTextSql,
+} from './translated-text.js';
 
 const MAX_PAGE_SIZE = 100;
 export const MAX_PAGE_OFFSET = 100_000;
@@ -53,13 +59,6 @@ function flattenedRelationSearchOrderBy(
     `${RELATION_SEARCH_ALIAS}.${foreignKey} ASC NULLS LAST, ` +
     `(${RELATION_SEARCH_ALIAS}.${flattenedColumn})::text ASC NULLS LAST`
   );
-}
-
-/** The name PostgreSQL resolves a safe column expression to, for de-duplication. */
-function resolvedColumnName(expression: string): string {
-  return expression.startsWith('"')
-    ? expression.slice(1, -1).replaceAll('""', '"')
-    : expression.toLowerCase();
 }
 
 /**
@@ -120,6 +119,7 @@ export function getUnsearchableRelationNames(config: InventoryResourceConfig): s
 function relationSubquery(
   config: InventoryResourceConfig,
   relation: RelationConfig,
+  use: 'search' | 'filter',
 ): string | null {
   const flattenedColumn = relation.flatten ? relation.fields[relation.flatten] : undefined;
   if (
@@ -166,8 +166,16 @@ function relationSubquery(
   if (relation.through && relation.orderBy) {
     orderByClause += `, (${RELATION_SEARCH_ALIAS}.${flattenedColumn})::text ASC NULLS LAST`;
   }
+  const column = `${RELATION_SEARCH_ALIAS}.${flattenedColumn}`;
+  let value = `${column}::text`;
+  if (relation.translated && config.publishLanguage) {
+    value =
+      use === 'search'
+        ? allTranslationsTextSql(column)
+        : translatedTextSql(column, config.publishLanguage);
+  }
   return (
-    `${RELATION_SEARCH_ALIAS}.${flattenedColumn}::text AS value ` +
+    `${value} AS value ` +
     `FROM ${relationFrom} AS ${RELATION_SEARCH_ALIAS} ` +
     `WHERE ${RELATION_SEARCH_ALIAS}.${relation.foreignKey} = ${quoteIdentifier(inventorySchema)}.${quoteIdentifier(config.table)}.${relation.referenceKey} ` +
     `ORDER BY ${orderByClause}`
@@ -190,7 +198,7 @@ function getRelationFilterColumns(
     if (!(relation.lookup || (relation.through && relation.flatten)) || excludedNames?.has(name)) {
       continue;
     }
-    const subquery = relationSubquery(config, relation);
+    const subquery = relationSubquery(config, relation, 'filter');
     if (!subquery) continue;
     filters[relation.publishAs ?? name] = relation.lookup
       ? { column: `(SELECT ${subquery} LIMIT 1)`, type: 'string' }
@@ -217,7 +225,7 @@ export function getRelationSearchExpressions(
     if (!relation.flatten || relation.searchable === false) continue;
     if ((excludedNames?.has(name) ?? false) !== excluded) continue;
 
-    const subquery = relationSubquery(config, relation);
+    const subquery = relationSubquery(config, relation, 'search');
     if (!subquery) continue;
 
     expressions.push({
@@ -239,7 +247,9 @@ export function getRelationSearchExpressions(
  */
 export function getSearchableColumns(config: InventoryResourceConfig): string[] {
   return [
-    ...(config.searchableColumns ?? []),
+    ...(config.searchableColumns ?? []).map((column) =>
+      isTranslatedColumn(config, column) ? allTranslationsTextSql(column) : column,
+    ),
     ...getRelationSearchExpressions(config).map(({ expression }) => expression),
   ];
 }
@@ -402,6 +412,15 @@ function getEffectiveFilterableColumns(
     if (attribute === 'kilometers') effective[`mileage${bound}`] ??= filter;
   }
   if (configured.fuelType) effective.fuel ??= configured.fuelType;
+
+  // A text filter compares the language the listing publishes.
+  for (const [key, filter] of Object.entries(effective)) {
+    if (filter.type !== 'string' || !isTranslatedColumn(config, filter.column)) continue;
+    effective[key] = {
+      ...filter,
+      column: translatedTextSql(filter.column, config.publishLanguage!),
+    };
+  }
 
   return effective;
 }
@@ -707,6 +726,9 @@ export function buildQuery(params: RawQueryParams, config: InventoryResourceConf
         column: sortBy,
         direction: sortDirection,
         ...(sortsByPrice || sortsByDerivedPrice ? { numeric: true } : {}),
+        ...(isTranslatedColumn(config, sortBy)
+          ? { translationLanguage: config.publishLanguage! }
+          : {}),
         // Rows may mix currencies, so the order follows the converted amount.
         ...(sortsByDerivedPrice && inMinorUnits
           ? { minorUnitCurrency: config.fields['currency']! }

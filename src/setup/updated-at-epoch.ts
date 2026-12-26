@@ -1,10 +1,9 @@
-import type { Knex } from 'knex';
-
 import {
   escapeRawFragmentPlaceholders,
   qualifiedTable,
   quoteIdentifier,
 } from '../db/postgres.adapter.js';
+import type { SetupDatabase } from './introspect.js';
 
 /** Unix seconds sit below 1e12; JavaScript/Java millisecond epochs do not. */
 function inferUpdatedAtEpoch(sample: number): 's' | 'ms' {
@@ -57,7 +56,7 @@ export function getUpdatedAtEpochPrompt(
 
 /** One non-null numeric or digit-string value from a last-updated column, or undefined when it cannot be read. */
 export async function sampleUpdatedAtValue(
-  db: Knex,
+  db: SetupDatabase,
   schema: string,
   table: string,
   column: string,

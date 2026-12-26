@@ -1067,6 +1067,35 @@ describe('mapRowToInventoryItem', () => {
   );
 });
 
+describe('a cover key beside a gallery (#44690)', () => {
+  it('lists a photo both relations reach once', () => {
+    const cover = 'https://shop.example.com/cover.jpg';
+    const photos = (referenceKey: string) => ({
+      table: 'media',
+      foreignKey: 'id',
+      referenceKey,
+      fields: { url: 'url' },
+      imageUrlField: 'url',
+    });
+
+    const item = mapRowToInventoryItem(
+      { id: 1, image_id: 7 },
+      {
+        table: 'products',
+        idColumn: 'id',
+        fields: {},
+        relations: { cover: photos('image_id'), gallery: photos('id') },
+      } as never,
+      new Map([
+        ['cover', new Map([['7', [{ url: cover }]]])],
+        ['gallery', new Map([['1', [{ url: cover }]]])],
+      ]),
+    );
+
+    expect(item.images).toEqual([cover]);
+  });
+});
+
 describe('lookup relations (#44260)', () => {
   const lookup = (table: string, column: string, publishAs: string) => ({
     table,
@@ -1680,5 +1709,78 @@ describe('lists through a join table (#44472)', () => {
 
     expect(item.category).toBe(baseConfig.fields['category']?.replaceAll("'", '') ?? '');
     expect(item.attributes).toEqual({ categories: [], tags: [] });
+  });
+});
+
+describe('translated JSON columns (#44691)', () => {
+  const config: InventoryResourceConfig = {
+    table: 'products',
+    idColumn: 'id',
+    publishLanguage: 'ar',
+    translatedColumns: ['"name"', 'description'],
+    fields: {
+      title: '"name"',
+      description: 'description',
+      price: 'price',
+      currency: "'SAR'",
+    },
+  };
+  const row = {
+    id: 1,
+    price: 125,
+    name: { ar: 'حذاء رياضي', en: 'Running shoe' },
+    description: { ar: ' \u00a0', fr: 'Léger', en: 'Light' },
+  };
+
+  it('publishes the chosen language and falls back by language code', () => {
+    const item = mapRowToInventoryItem(row, config, new Map());
+    expect(item.title).toBe('حذاء رياضي');
+    expect(item.description).toBe('Light');
+  });
+
+  it('keeps a plain value and publishes nothing for a value with no text', () => {
+    const item = mapRowToInventoryItem(
+      { ...row, name: 'Sandal', description: { ar: '', en: null } },
+      config,
+      new Map(),
+    );
+    expect(item.title).toBe('Sandal');
+    expect(item.description).toBeNull();
+  });
+
+  it('reads translated lookup and list values', () => {
+    const relation = {
+      foreignKey: 'id',
+      referenceKey: 'id',
+      translated: true,
+    };
+    const item = mapRowToInventoryItem(
+      row,
+      {
+        ...config,
+        relations: {
+          category: {
+            ...relation,
+            table: 'categories',
+            fields: { category: 'name' },
+            flatten: 'category',
+            lookup: true,
+          },
+          tags: {
+            ...relation,
+            table: 'product_tags',
+            fields: { tags: 'name' },
+            flatten: 'tags',
+            through: { table: 'tags', column: 'tag_id', key: 'id' },
+          },
+        },
+      },
+      new Map<string, Map<string, Record<string, unknown>[]>>([
+        ['category', new Map([['1', [{ category: { ar: 'أحذية', en: 'Shoes' } }]]])],
+        ['tags', new Map([['1', [{ tags: { en: 'new' } }, { tags: {} }]]])],
+      ]),
+    );
+    expect(item.category).toBe('أحذية');
+    expect(item.attributes['tags']).toEqual(['new']);
   });
 });

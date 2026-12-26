@@ -132,7 +132,14 @@ export async function collectJoins(options: {
       }
     }
     const alias = isImages ? 'url' : publishAs;
-    relations[saved?.[0] ?? key] = kept ?? {
+    const translated =
+      !isImages &&
+      tables
+        .find((table) => table.name === suggestion.farTable)
+        ?.columns.some(
+          (column) => column.name === suggestion.valueColumn && column.translationLanguages,
+        );
+    const relation: RelationConfig = kept ?? {
       schema: selectedSchema,
       table: suggestion.table,
       foreignKey: quote(suggestion.foreignKeyColumn),
@@ -153,6 +160,7 @@ export async function collectJoins(options: {
           }
         : {}),
     };
+    relations[saved?.[0] ?? key] = { ...relation, ...(translated ? { translated } : {}) };
   }
 
   if (leftOut.length > 0) {

@@ -1,9 +1,14 @@
 import { confirm } from '@inquirer/prompts';
-import type { Knex } from 'knex';
 import type { InventoryResourceConfig, RelationConfig } from '../config/config.types.js';
 import { escapeRawFragmentPlaceholders, qualifiedTable } from '../db/postgres.adapter.js';
 import { toStatusValueToken } from '../mapping/field-mapper.js';
-import type { ForeignKeyInfo, IntrospectedColumn, IntrospectedTable } from './introspect.js';
+import { pickTranslation } from '../mapping/translated-text.js';
+import type {
+  ForeignKeyInfo,
+  IntrospectedColumn,
+  IntrospectedTable,
+  SetupDatabase,
+} from './introspect.js';
 import {
   findStatusLookup,
   postgresIdentifierLookup,
@@ -20,7 +25,7 @@ const STATUS_NAME_LIMIT = 1_000;
 
 /** Names in a status lookup table, keyed by the value the listing column holds. */
 export async function readStatusNames(
-  db: Knex,
+  db: SetupDatabase,
   schema: string,
   lookup: StatusLookup,
   quote: (name: string) => string,
@@ -33,7 +38,8 @@ export async function readStatusNames(
   );
   return new Map(
     result.rows.flatMap((row) => {
-      const label = String(row.label ?? '').trim();
+      // Status names are matched against English words.
+      const label = String(pickTranslation(row.label, 'en') ?? '').trim();
       return label ? [[toStatusValueToken(row.value), label] as const] : [];
     }),
   );
@@ -45,7 +51,7 @@ export async function readStatusNames(
  * its table holds at least one status name.
  */
 export async function suggestStatusLookup(options: {
-  db: Knex;
+  db: SetupDatabase;
   schema: string;
   tableName: string;
   columns: IntrospectedColumn[];
@@ -145,15 +151,21 @@ export async function collectLookups(options: {
       continue;
     }
     askedLookupRelations.push(...joining.map(([name]) => name));
-    lookups[saved?.[0] ?? `${suggestion.table}__${suggestion.column}`] = keptRelation ?? {
-      schema: selectedSchema,
-      table: suggestion.table,
-      foreignKey: quote(suggestion.keyColumn),
-      referenceKey: quote(suggestion.column),
-      fields: { [publishAs]: quote(nameColumn) },
-      flatten: publishAs,
-      publishAs,
-      lookup: true,
+    const translated = table.columns.some(
+      (column) => column.name === nameColumn && column.translationLanguages,
+    );
+    lookups[saved?.[0] ?? `${suggestion.table}__${suggestion.column}`] = {
+      ...(keptRelation ?? {
+        schema: selectedSchema,
+        table: suggestion.table,
+        foreignKey: quote(suggestion.keyColumn),
+        referenceKey: quote(suggestion.column),
+        fields: { [publishAs]: quote(nameColumn) },
+        flatten: publishAs,
+        publishAs,
+        lookup: true,
+      }),
+      ...(translated ? { translated } : {}),
     };
   }
 
@@ -174,7 +186,8 @@ export function formatLeftOutIdColumns(
   const published = new Set([
     ...publishedColumns,
     ...Object.values(relations)
-      .filter((relation) => relation.lookup)
+      // A photo key is published as the photo it points at.
+      .filter((relation) => relation.lookup || relation.imageUrlField)
       .map((relation) => unquotePostgresIdentifier(relation.referenceKey)),
   ]);
   const leftOut = columnNames.filter((name) => /(Id|_id)$/.test(name) && !published.has(name));

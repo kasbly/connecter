@@ -1710,15 +1710,17 @@ describe('inventory routes', () => {
     }));
     // The real adapter over a stub driver that matches `text` keys exactly.
     const adapter = new PostgresAdapter({} as ConstructorParameters<typeof PostgresAdapter>[0]);
+    const driver = {
+      raw: async (_sql: string, parentIds?: string[]) => ({
+        rows: rows
+          .filter((row) => parentIds?.includes(row.sku))
+          .map((row) => ({ url: `https://example.com/${row.id}.jpg`, __fk: row.sku })),
+        fields: [{ name: '__fk', dataTypeID: 25 }],
+      }),
+    };
     Object.assign(adapter, {
-      db: {
-        raw: async (_sql: string, parentIds: string[]) => ({
-          rows: rows
-            .filter((row) => parentIds.includes(row.sku))
-            .map((row) => ({ url: `https://example.com/${row.id}.jpg`, __fk: row.sku })),
-          fields: [{ name: '__fk', dataTypeID: 25 }],
-        }),
-      },
+      config: { statementTimeoutMs: 10_000 },
+      db: { transaction: async (run: (trx: typeof driver) => unknown) => run(driver) },
     });
     const relation = {
       table: 'Image',

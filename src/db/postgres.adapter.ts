@@ -13,6 +13,7 @@ import type {
   TableInfo,
   ColumnInfo,
 } from './adapter.interface.js';
+import { readInTransaction } from './read-only.js';
 import {
   CalendarDate,
   normalizeStatusValue,
@@ -21,6 +22,8 @@ import {
 } from '../mapping/field-mapper.js';
 import { isoTextInstantExpression, isTextColumnExpression } from '../mapping/instant-text.js';
 import { throughRelationSource } from '../mapping/through-relation.js';
+import { arabicFoldFor } from '../mapping/search-fold.js';
+import { translatedTextSql } from '../mapping/translated-text.js';
 import {
   fallbackPriceExpression,
   safeNumericRangeExpression,
@@ -117,6 +120,10 @@ export function buildOrderByClause(sort: SortOptions): string {
   const direction = sort.direction === 'asc' ? 'ASC' : 'DESC';
   // The column was validated above; the numeric wrapper only adds a fixed CASE.
   let orderExpression = sort.numeric ? safeNumericRangeExpression(sort.column) : sort.column;
+  // `json` has no ordering operator, and `jsonb` orders by object shape.
+  if (sort.translationLanguage !== undefined) {
+    orderExpression = translatedTextSql(sort.column, sort.translationLanguage);
+  }
   const fallback = sort.priceFallbackColumn;
   if (fallback !== undefined) {
     if (!isSafeOrderByColumn(fallback)) {
@@ -204,13 +211,31 @@ function escapeLikePattern(value: unknown): string {
 }
 
 /**
- * Free-text predicate for one searchable expression, shared by live search and
- * the health probe. An array or JSON column has no `ILIKE` operator (42883), so
- * its text form is compared. The parentheses keep `::text` applying to the whole
- * of a hand-written expression, not just its last operand.
+ * Case- and Arabic-spelling-insensitive `LIKE` of one text expression against
+ * one bound pattern, shared by search, string filters and the health probe
+ * (which passes no `term`, so it checks every fold). The pattern is folded in a
+ * subquery so it is computed once, not per row. Folding deletes only marks and
+ * tatweel, so `LIKE` escapes survive it.
  */
-function searchableTextMatch(column: string): string {
-  return `(${escapeRawFragmentPlaceholders(column)})::text ILIKE ? ESCAPE '\\'`;
+function foldedIlike(textExpression: string, term?: string): string {
+  const fold = arabicFoldFor(term);
+  if (!fold) return `${textExpression} ILIKE ? ESCAPE '\\'`;
+  return `${fold(textExpression)} ILIKE (SELECT ${fold('?::text')}) ESCAPE '\\'`;
+}
+
+/**
+ * Free-text predicate for one searchable expression. An array or JSON column has
+ * no `ILIKE` operator (42883), so its text form is compared. The parentheses keep
+ * `::text` applying to the whole of a hand-written expression, not just its last
+ * operand.
+ */
+function searchableTextMatch(column: string, term?: string): string {
+  return foldedIlike(`(${escapeRawFragmentPlaceholders(column)})::text`, term);
+}
+
+/** `type: string` filter predicate; `::text` covers enum/uuid/date columns. */
+function stringFilterMatch(column: string, term?: string): string {
+  return foldedIlike(`${escapeRawFragmentPlaceholders(column)}::text`, term);
 }
 
 /**
@@ -321,20 +346,9 @@ export class PostgresAdapter implements DatabaseAdapter {
       pool: {
         min: this.config.pool.min,
         max: this.config.pool.max,
-        afterCreate: (
-          conn: PooledConnection & {
-            query: (sql: string, cb: (err: unknown) => void) => void;
-          },
-          done: (err: unknown) => void,
-        ) => {
+        afterCreate: (conn: PooledConnection, done: (err: unknown) => void) => {
           this.trackConnection(conn);
-          conn.query('SET default_transaction_read_only = ON', (err) => {
-            if (err) {
-              done(err);
-              return;
-            }
-            conn.query(`SET statement_timeout = ${this.config.statementTimeoutMs}`, done);
-          });
+          done(null);
         },
       },
     });
@@ -345,7 +359,9 @@ export class PostgresAdapter implements DatabaseAdapter {
 
     // Warm up the connection pool — create all min connections in parallel
     // so they're ready for the first request
-    await Promise.all(Array.from({ length: this.config.pool.min }, () => this.db!.raw('SELECT 1')));
+    await Promise.all(
+      Array.from({ length: this.config.pool.min }, () => this.read((trx) => trx.raw('SELECT 1'))),
+    );
   }
 
   private trackConnection(conn: PooledConnection): void {
@@ -381,6 +397,15 @@ export class PostgresAdapter implements DatabaseAdapter {
       throw new Error('Database not connected. Call connect() first.');
     }
     return this.db;
+  }
+
+  /** Every statement sent to the merchant's database goes through here. */
+  private read<T>(run: (trx: Knex.Transaction) => PromiseLike<T>): Promise<T> {
+    return readInTransaction(
+      this.getDb(),
+      [`statement_timeout = ${this.config.statementTimeoutMs}`],
+      run,
+    );
   }
 
   private applyBaseFilterAndConditions(
@@ -441,23 +466,22 @@ export class PostgresAdapter implements DatabaseAdapter {
       if (condition.operator === 'ANY ILIKE') {
         queryBuilder = queryBuilder.whereRaw(
           `EXISTS (SELECT 1 FROM (${escapeRawFragmentPlaceholders(condition.column)}) AS "__kasbly_any" ` +
-            `WHERE "__kasbly_any".value ILIKE ? ESCAPE '\\')`,
+            `WHERE ${foldedIlike('"__kasbly_any".value::text', String(condition.value))})`,
           [escapeLikePattern(condition.value)],
         );
         continue;
       }
-      // String `=` is exact-but-case-insensitive (ILIKE with no wildcards), so
-      // filter.color=white matches a catalogue value stored as 'White' (#25604).
+      // String `=` is exact but ignores case and Arabic spelling (ILIKE with no
+      // wildcards), so filter.color=white matches a stored 'White' (#25604).
       // Numeric `=` stays a bound equality because its value is a JS number.
       // `::text` mirrors the `IN` branch above: without it, PostgreSQL has no
       // `ILIKE` operator for a non-text column (enum/uuid/date), and any
       // `filterableColumns` entry of `type: string` mapped to one 500s with
       // `42883` (#26694).
       if (condition.operator === '=' && typeof condition.value === 'string') {
-        queryBuilder = queryBuilder.whereRaw(
-          `${escapeRawFragmentPlaceholders(condition.column)}::text ILIKE ? ESCAPE '\\'`,
-          [escapeLikePattern(condition.value)],
-        );
+        queryBuilder = queryBuilder.whereRaw(stringFilterMatch(condition.column, condition.value), [
+          escapeLikePattern(condition.value),
+        ]);
         continue;
       }
       // ISO `updatedSince` against DATE used to drop the cutoff's time (#38180).
@@ -531,7 +555,9 @@ export class PostgresAdapter implements DatabaseAdapter {
           for (let i = 0; i < groupConditions.length; i++) {
             const sc = groupConditions[i]!;
             const method = i === 0 ? 'whereRaw' : 'orWhereRaw';
-            this[method](searchableTextMatch(sc.column), [`%${escapeLikePattern(sc.value)}%`]);
+            this[method](searchableTextMatch(sc.column, String(sc.value)), [
+              `%${escapeLikePattern(sc.value)}%`,
+            ]);
           }
         });
       }
@@ -562,10 +588,12 @@ export class PostgresAdapter implements DatabaseAdapter {
 
     dataQuery = this.applyBaseFilterAndConditions(dataQuery, db, conditions, baseFilter);
 
-    const dataPromise = dataQuery
+    dataQuery = dataQuery
       .orderByRaw(buildOrderByClause(sort))
       .limit(pagination.pageSize)
-      .offset(offset) as Promise<Record<string, unknown>[]>;
+      .offset(offset);
+    const readRows = (): Promise<Record<string, unknown>[]> =>
+      this.read((trx) => dataQuery.transacting(trx));
 
     // The inventory route's wire-contract backfill (#25984) re-enters `query`
     // with the same conditions/baseFilter purely to pull more raw rows once
@@ -574,7 +602,7 @@ export class PostgresAdapter implements DatabaseAdapter {
     // instead of paying for a redundant bounded COUNT against the merchant's
     // live database on every extra fetch (#17420 residual, see #27787).
     if (pagination.skipCount) {
-      const rows = await dataPromise;
+      const rows = await readRows();
       return { rows, total: 0, totalIsCapped: false };
     }
 
@@ -588,8 +616,11 @@ export class PostgresAdapter implements DatabaseAdapter {
     countRows = this.applyBaseFilterAndConditions(countRows, db, conditions, baseFilter);
     const countQuery = db.count('* as count').from(countRows.limit(countLimit).as('bounded_count'));
 
-    // Run count and data queries in parallel
-    const [countResult, rows] = await Promise.all([countQuery.first(), dataPromise]);
+    // Run count and data queries in parallel, each on its own connection
+    const [countResult, rows] = await Promise.all([
+      this.read((trx) => countQuery.first().transacting(trx)),
+      readRows(),
+    ]);
 
     const total = Number((countResult as Record<string, unknown>)?.count ?? 0);
     return { rows, total, totalIsCapped: total >= countLimit };
@@ -618,12 +649,12 @@ export class PostgresAdapter implements DatabaseAdapter {
       queryBuilder = queryBuilder.andWhereRaw(`(${escapeRawFragmentPlaceholders(baseFilter)})`);
     }
 
-    const row = (await queryBuilder.first()) as Record<string, unknown> | undefined;
+    const row = (await this.read((trx) => queryBuilder.first().transacting(trx))) as
+      Record<string, unknown> | undefined;
     return row ?? null;
   }
 
   async queryRelation(query: RelationQuery): Promise<Map<string, Record<string, unknown>[]>> {
-    const db = this.getDb();
     const result = new Map<string, Record<string, unknown>[]>();
 
     // Use a single raw query for maximum performance — avoids Knex builder overhead
@@ -696,7 +727,7 @@ export class PostgresAdapter implements DatabaseAdapter {
         sql += ` AND (${escapedFilter})`;
       }
       sql += ` ORDER BY ${orderBy}`;
-      await db.raw(sql);
+      await this.read((trx) => trx.raw(sql));
       return result;
     }
 
@@ -719,7 +750,9 @@ export class PostgresAdapter implements DatabaseAdapter {
     };
     let rawResult: RelationResult;
     try {
-      rawResult = await db.raw<RelationResult>(boundedSql(foreignKey), query.parentIds);
+      rawResult = await this.read((trx) =>
+        trx.raw<RelationResult>(boundedSql(foreignKey), query.parentIds),
+      );
     } catch (error) {
       // A parent id that cannot coerce onto the child FK's type (text SKU
       // "DRAFT-99" against an integer FK, or a bigint against an integer FK)
@@ -727,9 +760,9 @@ export class PostgresAdapter implements DatabaseAdapter {
       // so the dirty id is simply a miss and clean parents still get their
       // rows. The indexed comparison above stays the fast path (#32165).
       if (!isUncoercibleValueError(error)) throw error;
-      rawResult = await db.raw<RelationResult>(
-        boundedSql(`${foreignKey}::text`),
-        query.parentIds.map(String),
+      // The failed statement aborted its transaction, so the retry opens its own.
+      rawResult = await this.read((trx) =>
+        trx.raw<RelationResult>(boundedSql(`${foreignKey}::text`), query.parentIds.map(String)),
       );
     }
 
@@ -783,21 +816,18 @@ export class PostgresAdapter implements DatabaseAdapter {
     const rangeColumns = query.rangeColumns ?? [];
     if (query.columns.length === 0 && filterColumns.length === 0 && rangeColumns.length === 0)
       return;
-    const db = this.getDb();
 
     // Same OR-within-the-group shape `applyBaseFilterAndConditions` gives a
     // real search: any configured column may resolve `ILIKE`, so all of them
     // must be checked in one statement rather than short-circuiting on the
     // first. Searchable columns use the live search predicate. String-filter
-    // columns use `${column}::text ILIKE`, matching the live `=` branch, so
-    // enum/integer status can pass `/health` (#26694, #27056).
+    // columns use the live `=` predicate, so enum/integer status can pass
+    // `/health` (#26694, #27056).
     // Range columns use the same CASE expression as the live path, ensuring
     // placeholders such as `N/A` never reach a numeric cast (#29552).
     const searchClause = [
-      ...query.columns.map(searchableTextMatch),
-      ...filterColumns.map(
-        (column) => `${escapeRawFragmentPlaceholders(column)}::text ILIKE ? ESCAPE '\\'`,
-      ),
+      ...query.columns.map((column) => searchableTextMatch(column)),
+      ...filterColumns.map((column) => stringFilterMatch(column)),
       ...rangeColumns.map(
         (column) =>
           `${escapeRawFragmentPlaceholders(safeNumericRangeExpression(column))} IS NOT NULL`,
@@ -812,7 +842,7 @@ export class PostgresAdapter implements DatabaseAdapter {
       sql += ` AND (${escapeRawFragmentPlaceholders(query.baseFilter)})`;
     }
 
-    await db.raw(sql, bindings);
+    await this.read((trx) => trx.raw(sql, bindings));
   }
 
   /**
@@ -838,7 +868,6 @@ export class PostgresAdapter implements DatabaseAdapter {
    * order the mapping-sample page already uses.
    */
   async distinctValues(query: DistinctValuesQuery): Promise<unknown[]> {
-    const db = this.getDb();
     const where = query.baseFilter
       ? ` WHERE (${escapeRawFragmentPlaceholders(query.baseFilter)})`
       : '';
@@ -846,9 +875,11 @@ export class PostgresAdapter implements DatabaseAdapter {
     const sampled =
       `SELECT ${escapeRawFragmentPlaceholders(query.column)} AS "value" ` +
       `FROM ${qualifiedTable(query.schema, query.table)}${where}${orderBy} LIMIT ?`;
-    const result = await db.raw<{ rows: { value: unknown }[] }>(
-      `SELECT DISTINCT "value" FROM (${sampled}) AS "sampled_rows" LIMIT ?`,
-      [query.scanLimit, query.limit],
+    const result = await this.read((trx) =>
+      trx.raw<{ rows: { value: unknown }[] }>(
+        `SELECT DISTINCT "value" FROM (${sampled}) AS "sampled_rows" LIMIT ?`,
+        [query.scanLimit, query.limit],
+      ),
     );
 
     return (result?.rows ?? []).map((row) => row.value);
@@ -856,8 +887,7 @@ export class PostgresAdapter implements DatabaseAdapter {
 
   async healthCheck(): Promise<boolean> {
     try {
-      const db = this.getDb();
-      await db.raw('SELECT 1');
+      await this.read((trx) => trx.raw('SELECT 1'));
       return true;
     } catch {
       return false;
@@ -865,19 +895,20 @@ export class PostgresAdapter implements DatabaseAdapter {
   }
 
   async introspect(): Promise<TableInfo[]> {
-    const db = this.getDb();
     const tables: TableInfo[] = [];
 
-    const tableRows = await db.raw<{ rows: { tablename: string }[] }>(
-      `SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`,
+    const tableRows = await this.read((trx) =>
+      trx.raw<{ rows: { tablename: string }[] }>(
+        `SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`,
+      ),
     );
 
     for (const tableRow of tableRows.rows) {
-      const columnRows = await db.raw<{
-        rows: { column_name: string; data_type: string; is_nullable: string }[];
-      }>(
-        `SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_name = ? AND table_schema = 'public' ORDER BY ordinal_position`,
-        [tableRow.tablename],
+      const columnRows = await this.read((trx) =>
+        trx.raw<{ rows: { column_name: string; data_type: string; is_nullable: string }[] }>(
+          `SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_name = ? AND table_schema = 'public' ORDER BY ordinal_position`,
+          [tableRow.tablename],
+        ),
       );
 
       const columns: ColumnInfo[] = columnRows.rows.map((col) => ({
@@ -886,8 +917,10 @@ export class PostgresAdapter implements DatabaseAdapter {
         nullable: col.is_nullable === 'YES',
       }));
 
-      const countResult = await db.raw<{ rows: { count: string }[] }>(
-        `SELECT count(*) as count FROM "${tableRow.tablename}"`,
+      const countResult = await this.read((trx) =>
+        trx.raw<{ rows: { count: string }[] }>(
+          `SELECT count(*) as count FROM "${tableRow.tablename}"`,
+        ),
       );
       const rowCount = Number(countResult.rows[0]?.count ?? 0);
 

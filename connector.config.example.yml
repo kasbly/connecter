@@ -72,6 +72,12 @@ resources:
     # not on sale; those listings are then published at this column's price.
     # priceFallback: 'regular_price'
 
+    # json/jsonb columns that keep every language in one object, such as
+    # {"ar": "...", "en": "..."}. publishLanguage is shown and filtered (another
+    # language when it is empty); search matches all of them.
+    # publishLanguage: 'ar'
+    # translatedColumns: ['"name"', '"description"']
+
     # Map source-system availability terms to Kasbly's five status tokens.
     # Omit the whole block to accept ACTIVE, DRAFT, RESERVED, SOLD, and EXPIRED
     # (case-insensitive). Tokens you leave out of a block you do provide have no

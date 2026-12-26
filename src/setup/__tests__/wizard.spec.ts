@@ -11310,3 +11310,388 @@ describe('runWizard join tables (#44472)', () => {
       expect(inventory.relations).not.toHaveProperty('product_tags__tag_id');
     }));
 });
+
+describe('runWizard with photos the listing points at (#44690)', () => {
+  const table = (name: string, ...columns: string[]): IntrospectedTable => ({
+    name,
+    kind: 'table',
+    rowCount: 2,
+    columns: columns.map((column) => ({
+      name: column,
+      type: /(^id|_id)$/.test(column) ? 'integer' : 'text',
+      nullable: true,
+      isPrimaryKey: column === 'id',
+    })),
+  });
+
+  /** Accepts every default. */
+  async function setUp(tables: IntrospectedTable[], keys: [string, string, string][]) {
+    const db = Object.assign(vi.fn(), {
+      destroy: vi.fn().mockResolvedValue(undefined),
+      withSchema: vi.fn(() => ({
+        table: vi.fn(() => ({ first: vi.fn().mockResolvedValue(null) })),
+      })),
+    });
+    vi.clearAllMocks();
+    promptMocks.select.mockImplementation(
+      ({ message, default: fallback }: { message: string; default?: string }) => {
+        if (message.startsWith('Database type')) return Promise.resolve('postgres');
+        if (message.startsWith('Which table contains')) return Promise.resolve('products');
+        if (message.startsWith('Which column is the unique listing id'))
+          return Promise.resolve('id');
+        if (message.startsWith('Which reverse proxy')) return Promise.resolve('bundled');
+        const field = /^Which column contains the (\w+)\?$/.exec(message)?.[1];
+        if (field) {
+          return Promise.resolve(
+            ['title', 'price', 'currency'].includes(field) ? field : '\0unmapped',
+          );
+        }
+        return Promise.resolve(fallback ?? '\0unmapped');
+      },
+    );
+    promptMocks.input.mockImplementation(({ message }: { message: string }) => {
+      if (message.startsWith('PostgreSQL schema')) return Promise.resolve('public');
+      return Promise.resolve(message.startsWith('Port') ? '5432' : 'connector.merchant.example');
+    });
+    promptMocks.password.mockResolvedValue('p@ss#word');
+    promptMocks.confirm.mockImplementation(
+      ({ message, default: fallback }: { message: string; default?: boolean }) => {
+        if (message.startsWith('Does this database require TLS')) return Promise.resolve(false);
+        if (message.startsWith('Existing connector configuration')) return Promise.resolve(true);
+        return Promise.resolve(fallback ?? false);
+      },
+    );
+    promptMocks.checkbox.mockImplementation(
+      ({ choices }: { choices: { value: string; checked?: boolean }[] }) =>
+        Promise.resolve(choices.filter((c) => c.checked).map((c) => c.value)),
+    );
+    vi.mocked(introspectDatabase).mockResolvedValueOnce({
+      db: db as never,
+      result: {
+        tables,
+        foreignKeys: keys.map(([fromTable, fromColumn, toTable]) => ({
+          constraintName: `${fromTable}_${fromColumn}_fk`,
+          fromTable,
+          fromColumn,
+          toTable,
+          toColumn: 'id',
+        })),
+      },
+      retriedWithTls: false,
+    });
+    await runWizard();
+    return loadExistingSetupConfig('connector.config.yml', '.env').resources.inventory;
+  }
+
+  async function inTempDirectory(run: () => Promise<void>) {
+    const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
+    const previousDirectory = process.cwd();
+    const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      process.chdir(directory);
+      await run();
+    } finally {
+      consoleLog.mockRestore();
+      process.chdir(previousDirectory);
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
+
+  const logged = () => vi.mocked(console.log).mock.calls.flat().join('\n');
+  const products = (...extra: string[]) =>
+    table('products', 'id', 'title', 'price', 'currency', ...extra);
+  const photoKey = {
+    schema: 'public',
+    table: 'media',
+    foreignKey: '"id"',
+    referenceKey: '"image_id"',
+    fields: { url: '"url"' },
+    imageUrlField: 'url',
+  };
+
+  it('joins products.image_id to media.url by default', () =>
+    inTempDirectory(async () => {
+      const tables = [products('image_id'), table('media', 'id', 'url')];
+      const keys: [string, string, string][] = [['products', 'image_id', 'media']];
+      const inventory = await setUp(tables, keys);
+
+      expect(promptMocks.confirm).toHaveBeenCalledWith({
+        message: 'Add relation: media (images, FK: products.image_id -> media.id)?',
+        default: true,
+      });
+      expect(inventory.relations).toEqual({ media__image_id_photos: photoKey });
+      expect(logged()).not.toContain('left out of the catalog');
+      expect(logged()).not.toContain(EMPTY_RELATION_FK_HINT);
+
+      expect((await setUp(tables, keys)).relations).toEqual(inventory.relations);
+    }));
+
+  it('repairs a saved media.id = products.id relation on a rerun', () =>
+    inTempDirectory(async () => {
+      const tables = [products('image_id'), table('media', 'id', 'url')];
+      const keys: [string, string, string][] = [['products', 'image_id', 'media']];
+      await setUp(tables, keys);
+      const saved = yaml.load(readFileSync('connector.config.yml', 'utf8')) as {
+        resources: { inventory: InventoryResourceConfig };
+      };
+      saved.resources.inventory.relations = {
+        media__id: { ...photoKey, referenceKey: '"id"' },
+      };
+      writeFileSync('connector.config.yml', yaml.dump(saved));
+
+      expect((await setUp(tables, keys)).relations).toEqual({ media__id: photoKey });
+    }));
+
+  it('still sets up a gallery table when the listing also points at one of its rows', () =>
+    inTempDirectory(async () => {
+      const inventory = await setUp(
+        [products('image_id'), table('photos', 'id', 'product_id', 'url')],
+        [['products', 'image_id', 'photos']],
+      );
+
+      expect(inventory.relations).toMatchObject({
+        photos__image_id_photos: { foreignKey: '"id"', referenceKey: '"image_id"' },
+        photos__product_id: { foreignKey: '"product_id"', referenceKey: '"id"' },
+      });
+    }));
+
+  it('adds nothing by default when no column plausibly joins the photo table', () =>
+    inTempDirectory(async () => {
+      const inventory = await setUp([products(), table('media', 'id', 'url')], []);
+
+      expect(promptMocks.select).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: 'Which column on media joins to products?',
+          default: '\0none',
+        }),
+      );
+      expect(inventory.relations).toBeUndefined();
+    }));
+
+  it('does not default a chosen media.id to the listing id', () =>
+    inTempDirectory(async () => {
+      promptMocks.select.mockReset();
+      const run = setUp([products(), table('media', 'id', 'url')], []);
+      const answerDefaults = promptMocks.select.getMockImplementation()!;
+      promptMocks.select.mockImplementation((prompt: { message: string; default?: string }) =>
+        prompt.message.startsWith('Which column on media joins')
+          ? Promise.resolve('id')
+          : answerDefaults(prompt),
+      );
+
+      expect((await run).relations).toBeUndefined();
+      expect(promptMocks.select).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: 'Which column on products does media.id match?',
+          default: '\0none',
+        }),
+      );
+    }));
+});
+
+describe('translated JSON columns (#44691)', () => {
+  it('offers JSON names by language, asks which to publish and keeps the answer', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
+    const previousDirectory = process.cwd();
+    vi.clearAllMocks();
+    const name = { ar: 'حذاء رياضي', en: 'Running shoe' };
+    const db = Object.assign(vi.fn(), {
+      destroy: vi.fn().mockResolvedValue(undefined),
+      raw: vi.fn((sql: string) =>
+        Promise.resolve({
+          rows: sql.startsWith('SELECT "meta"') ? [{ value: { width: 1 } }] : [{ value: name }],
+        }),
+      ),
+    });
+    const languagePrompts: Array<{ default?: string; choices: Array<{ value: string }> }> = [];
+    promptMocks.select.mockImplementation(
+      (prompt: { message: string; default?: string; choices: Array<{ value: string }> }) => {
+        if (prompt.message.startsWith('Database type')) return Promise.resolve('postgres');
+        if (prompt.message.startsWith('Which table contains')) return Promise.resolve('products');
+        if (prompt.message.startsWith('Which column is the unique listing id'))
+          return Promise.resolve('id');
+        if (prompt.message.startsWith('Which reverse proxy')) return Promise.resolve('none');
+        if (prompt.message.startsWith('Which language should be published')) {
+          languagePrompts.push(prompt);
+          return Promise.resolve(languagePrompts.length === 1 ? 'en' : prompt.default);
+        }
+        const field = /^Which column contains the (\w+)\?$/.exec(prompt.message)?.[1];
+        if (field === 'title') {
+          expect(prompt.default).toBe('name');
+          expect(prompt.choices.map((choice) => choice.value)).not.toContain('meta');
+          return Promise.resolve('name');
+        }
+        if (field === 'price') return Promise.resolve('price');
+        if (field === 'currency') return Promise.resolve(FIXED_VALUE_FIELD_VALUE);
+        return Promise.resolve(UNMAPPED_FIELD_VALUE);
+      },
+    );
+    promptMocks.input.mockImplementation(({ message }: { message: string }) => {
+      if (message.startsWith('Host')) return Promise.resolve('database.example.com');
+      if (message.startsWith('Port')) return Promise.resolve('5432');
+      if (message.startsWith('Database name')) return Promise.resolve('catalog');
+      if (message.startsWith('PostgreSQL schema')) return Promise.resolve('public');
+      if (message.startsWith('Fixed currency')) return Promise.resolve('SAR');
+      return Promise.resolve('reader');
+    });
+    promptMocks.password.mockResolvedValue('password');
+    promptMocks.confirm.mockImplementation(({ message }: { message: string }) =>
+      Promise.resolve(!message.startsWith('Does this database require TLS')),
+    );
+    promptMocks.checkbox.mockImplementation(({ message, choices }) =>
+      Promise.resolve(
+        message.startsWith('Which columns should be searchable')
+          ? choices
+              .filter((choice: { checked: boolean }) => choice.checked)
+              .map((choice: { value: string }) => choice.value)
+          : [],
+      ),
+    );
+    vi.mocked(introspectDatabase).mockImplementation(async () => ({
+      db: db as never,
+      result: {
+        tables: [
+          {
+            name: 'products',
+            kind: 'table',
+            rowCount: 2,
+            columns: [
+              { name: 'id', type: 'integer', nullable: false, isPrimaryKey: true },
+              { name: 'name', type: 'jsonb', nullable: false, isPrimaryKey: false },
+              { name: 'price', type: 'numeric', nullable: false, isPrimaryKey: false },
+              { name: 'meta', type: 'jsonb', nullable: true, isPrimaryKey: false },
+            ],
+          },
+        ],
+        foreignKeys: [],
+      },
+      retriedWithTls: false,
+    }));
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+
+    try {
+      process.chdir(directory);
+      for (let run = 0; run < 2; run++) {
+        await runWizard();
+        const inventory = loadExistingSetupConfig(
+          join(directory, 'connector.config.yml'),
+          join(directory, '.env'),
+        ).resources.inventory;
+        expect(inventory.translatedColumns).toEqual(['"name"']);
+        expect(inventory.publishLanguage).toBe('en');
+        expect(inventory.searchableColumns).toContain('"name"');
+        expect(mapRowToInventoryItem({ id: 1, name, price: 5 }, inventory, new Map()).title).toBe(
+          'Running shoe',
+        );
+      }
+      expect(languagePrompts[0]!.default).toBe('ar');
+      expect(languagePrompts[1]!.default).toBe('en');
+      expect(log.mock.calls.flat().join('\n')).toContain(
+        'products.meta: its key "width" is not a language code',
+      );
+    } finally {
+      log.mockRestore();
+      process.chdir(previousDirectory);
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('runWizard variants table (#44692)', () => {
+  const column = (name: string, type = 'text') => ({
+    name,
+    type,
+    nullable: true,
+    isPrimaryKey: name === 'id',
+  });
+
+  /** Picks `selected` and keeps every default up to the first field question. */
+  async function setUp(selected: string) {
+    vi.clearAllMocks();
+    const logged: string[] = [];
+    const log = vi.spyOn(console, 'log').mockImplementation((line: unknown) => {
+      logged.push(String(line));
+    });
+    const db = Object.assign(vi.fn(), { destroy: vi.fn().mockResolvedValue(undefined) });
+    promptMocks.select.mockImplementation(({ message }: { message: string }) => {
+      if (message.startsWith('Database type')) return Promise.resolve('postgres');
+      if (message.startsWith('Which table contains')) return Promise.resolve(selected);
+      return Promise.reject(new Error(`reached: ${message}`));
+    });
+    promptMocks.input.mockImplementation(({ message }: { message: string }) => {
+      if (message.startsWith('Port')) return Promise.resolve('5432');
+      if (message.startsWith('PostgreSQL schema')) return Promise.resolve('public');
+      return Promise.resolve('reader');
+    });
+    promptMocks.password.mockResolvedValue('password');
+    promptMocks.confirm.mockImplementation((prompt: { message: string; default?: boolean }) =>
+      Promise.resolve(
+        prompt.message.startsWith('Does this database require TLS') ? false : prompt.default,
+      ),
+    );
+    vi.mocked(introspectDatabase).mockResolvedValueOnce({
+      db: db as never,
+      result: {
+        tables: [
+          {
+            name: 'product_variants',
+            kind: 'table',
+            rowCount: 75,
+            columns: [
+              column('id', 'integer'),
+              column('product_id', 'integer'),
+              column('title'),
+              column('price', 'numeric'),
+              column('inventory_quantity', 'integer'),
+            ],
+          },
+          {
+            name: 'products',
+            kind: 'table',
+            rowCount: 25,
+            columns: [column('id', 'integer'), column('title'), column('status')],
+          },
+        ],
+        foreignKeys: [
+          {
+            constraintName: 'variant_product_fk',
+            fromTable: 'product_variants',
+            fromColumn: 'product_id',
+            toTable: 'products',
+            toColumn: 'id',
+          },
+        ],
+      },
+      retriedWithTls: false,
+    });
+    try {
+      await expect(runWizard()).rejects.toThrow(
+        'Setup stopped and saved nothing. Create the view products_listings',
+      );
+    } finally {
+      log.mockRestore();
+    }
+    expect(db.destroy).toHaveBeenCalled();
+    return logged.join('\n');
+  }
+
+  it.each(['product_variants', 'products'])(
+    'prints the view and saves nothing when %s is picked',
+    async (selected) => {
+      const directory = mkdtempSync(join(tmpdir(), 'connector-variants-'));
+      const previous = process.cwd();
+      process.chdir(directory);
+      try {
+        const printed = await setUp(selected);
+
+        expect(printed).toContain('CREATE VIEW "public"."products_listings" AS');
+        expect(printed).toContain('GRANT SELECT ON "public"."products_listings" TO "reader";');
+        expect(printed).not.toContain('Step 3: Field Mapping');
+        expect(readdirSync(directory)).toEqual([]);
+      } finally {
+        process.chdir(previous);
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+  );
+});

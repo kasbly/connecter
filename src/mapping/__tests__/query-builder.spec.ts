@@ -7,9 +7,11 @@ import {
   getUnsearchableRelationNames,
   splitConditions,
 } from '../query-builder.js';
+import { arabicFoldFor } from '../search-fold.js';
 import { STATUS_VALUE_BTRIM_CHARS_SQL as BTRIM_CHARS } from '../field-mapper.js';
 import { fallbackPriceExpression, safeNumericRangeExpression } from '../numeric-range.js';
 import { buildOrderByClause } from '../../db/postgres.adapter.js';
+import { connectorConfigSchema } from '../../config/config.schema.js';
 import type { InventoryResourceConfig } from '../../config/config.types.js';
 
 const baseConfig: InventoryResourceConfig = {
@@ -124,6 +126,38 @@ describe('buildQuery', () => {
     expect(searchConditions).toHaveLength(2);
     expect(searchConditions[0]!.operator).toBe('ILIKE');
     expect(searchConditions[0]!.value).toBe('Hyundai');
+  });
+
+  // Folding happens in SQL on both sides, so a database that cannot fold still
+  // receives the customer's own spelling (#44693).
+  it('hands Arabic search terms to the adapter as typed', () => {
+    const { conditions } = buildQuery({ search: 'ساعه ابل ١٥' }, baseConfig);
+
+    expect(splitConditions(conditions).searchConditions.map(({ value }) => value)).toEqual([
+      'ساعه',
+      'ساعه',
+      'ابل',
+      'ابل',
+      '١٥',
+      '١٥',
+    ]);
+  });
+
+  it.each([
+    ['أبل', 'ابل'],
+    ['إطار', 'اطار'],
+    ['ساعة', 'ساعه'],
+    ['مستوى', 'مستوي'],
+    ['١٥', '15'],
+  ])('folds %s and %s with the same SQL (#44693)', (typed, variant) => {
+    const sql = arabicFoldFor(typed)?.('title');
+
+    expect(sql).toBeDefined();
+    expect(arabicFoldFor(variant)?.('title')).toBe(sql);
+  });
+
+  it('leaves a Latin word without an Arabic fold (#44693)', () => {
+    expect(arabicFoldFor('Hyundai')).toBeUndefined();
   });
 
   it('searches flattened relation values alongside main-table columns (#30073)', () => {
@@ -1437,5 +1471,83 @@ describe('lists through a join table (#44472)', () => {
     expect(buildQuery({ 'filter.category': 'Bags' }, excluded).ignoredFilters).toEqual([
       'category',
     ]);
+  });
+});
+
+describe('translated JSON columns (#44691)', () => {
+  const config: InventoryResourceConfig = {
+    table: 'products',
+    idColumn: 'id',
+    publishLanguage: 'ar',
+    translatedColumns: ['"name"'],
+    fields: { title: '"name"', price: 'price' },
+    searchableColumns: ['"name"', 'sku'],
+    filterableColumns: { category: { column: '"name"', type: 'string' } },
+    relations: {
+      brand: {
+        table: 'brands',
+        foreignKey: 'id',
+        referenceKey: 'brand_id',
+        fields: { make: '"name"' },
+        flatten: 'make',
+        publishAs: 'make',
+        lookup: true,
+        translated: true,
+      },
+    },
+  };
+  const query = buildQuery(
+    { search: 'x', 'filter.category': 'a', 'filter.make': 'b', sortBy: 'title' },
+    config,
+  );
+  const column = (operator: string, value: string) =>
+    query.conditions.find((c) => c.operator === operator && c.value === value)!.column;
+
+  it('searches every stored language of a translated column and lookup', () => {
+    const [name, sku, brand] = getSearchableColumns(config);
+    expect(name).toContain('string_agg("__kasbly_translation".value');
+    expect(name).toContain('jsonb_each(to_jsonb("name"))');
+    expect(sku).toBe('sku');
+    expect(brand).toContain('jsonb_each(to_jsonb(__kasbly_search_relation."name"))');
+    expect(brand).toContain('string_agg("__kasbly_translation".value');
+  });
+
+  it('filters and sorts by the published language', () => {
+    const published = `ORDER BY "__kasbly_translation".key = 'ar' DESC`;
+    expect(column('=', 'a')).toContain(published);
+    expect(column('=', 'b')).toContain(published);
+    expect(buildOrderByClause(query.sort)).toContain(published);
+  });
+
+  it('leaves columns that are not translated as they were', () => {
+    const plain = buildQuery(
+      { sortBy: 'price' },
+      { ...config, translatedColumns: undefined, relations: undefined },
+    );
+    expect(plain.sort.translationLanguage).toBeUndefined();
+    expect(
+      getSearchableColumns({ ...config, translatedColumns: [], relations: undefined }),
+    ).toEqual(['"name"', 'sku']);
+  });
+
+  it('refuses a language code or column that could carry SQL', () => {
+    expect(() =>
+      buildOrderByClause({
+        column: '"name"',
+        direction: 'asc',
+        translationLanguage: "ar' OR '1'='1",
+      }),
+    ).toThrow('unsafe language code');
+    const parse = (inventory: object) =>
+      connectorConfigSchema.shape.resources.shape.inventory.safeParse({
+        table: 'products',
+        idColumn: 'id',
+        fields: { title: '"name"', price: 'price', currency: "'SAR'" },
+        ...inventory,
+      }).success;
+    expect(parse({ publishLanguage: 'pt-BR', translatedColumns: ['"name"'] })).toBe(true);
+    expect(parse({ publishLanguage: "ar'; --", translatedColumns: ['"name"'] })).toBe(false);
+    expect(parse({ publishLanguage: 'ar', translatedColumns: ['name) --'] })).toBe(false);
+    expect(parse({ translatedColumns: ['"name"'] })).toBe(false);
   });
 });

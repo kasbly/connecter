@@ -14,6 +14,8 @@ export interface RelationSuggestion {
   toColumn: string;
   relationType: 'images' | 'features' | 'generic';
   confidence: 'high' | 'medium' | 'low';
+  /** The listing holds the key: `toColumn` (`products.image_id`) points at `foreignKeyColumn`. */
+  fromListing?: true;
 }
 
 // Currency-suffixed price columns (`price_sar`, `sellingPriceUsd`).
@@ -536,21 +538,65 @@ export function classifyRelationType(table: IntrospectedTable): RelationSuggesti
   return 'generic';
 }
 
+// A listing column, table or column name that says it is about photos.
+const PHOTO_NAME = /image|img|photo|picture|thumb|cover(?!age)|gallery|media/i;
+// Surrogate key names: two tables sharing one says nothing about how they relate.
+const SURROGATE_KEY = /^(id|uuid|guid)$/i;
+
+/** Whether a column is named as the key of a table (`product_id` for `products`). */
+function isKeyNamedFor(column: string, table: string): boolean {
+  const stem = stemWithoutId(column);
+  return (
+    looksLikeJoinColumn(column) &&
+    (stem === normalizeIdent(table) || stem === normalizeIdent(singularName(table)))
+  );
+}
+
+/** Whether a table has a column named for the listing table, i.e. holds rows about listings. */
+export function hasListingKeyColumn(mainTable: string, columns: IntrospectedColumn[]): boolean {
+  return columns.some((column) => isKeyNamedFor(column.name, mainTable));
+}
+
 /**
  * Default parent column for a manually picked child join column (#32166): the
  * previously saved reference on rerun, then a same-named parent column
- * (sku/sku), then the listing id.
+ * (sku/sku), then the listing id. When the child column is that table's own
+ * primary key, only a listing column that points at it will do
+ * (`variants.product_id` -> `products.id`): joining two unrelated keys would
+ * attach other listings' rows (#44690).
  */
 export function suggestReferenceColumn(input: {
   parentColumns: IntrospectedColumn[];
   childColumn: string;
   idColumn: string;
   savedReference?: string;
-}): string {
+  mainTable?: string;
+  childTable?: IntrospectedTable;
+}): string | null {
   const has = (name: string | undefined): name is string =>
     name !== undefined && input.parentColumns.some((column) => column.name === name);
   if (has(input.savedReference)) return input.savedReference;
-  return has(input.childColumn) ? input.childColumn : input.idColumn;
+
+  const { childTable, childColumn, mainTable } = input;
+  const keys = childTable?.columns.filter((column) => column.isPrimaryKey) ?? [];
+  const isOwnKey =
+    keys.length === 1 &&
+    keys[0]!.name === childColumn &&
+    !(mainTable !== undefined && isKeyNamedFor(childColumn, mainTable)) &&
+    (SURROGATE_KEY.test(childColumn) || childColumn !== input.idColumn);
+  if (!isOwnKey) return has(childColumn) ? childColumn : input.idColumn;
+
+  const named = input.parentColumns.filter((column) =>
+    isKeyNamedFor(column.name, childTable!.name),
+  );
+  const photoKeys =
+    classifyRelationType(childTable!) === 'images'
+      ? input.parentColumns.filter(
+          (column) => looksLikeJoinColumn(column.name) && PHOTO_NAME.test(column.name),
+        )
+      : [];
+  const candidates = named.length > 0 ? named : photoKeys;
+  return candidates.length === 1 ? candidates[0]!.name : null;
 }
 
 /**
@@ -559,26 +605,23 @@ export function suggestReferenceColumn(input: {
  * often store `product_id` / `car_id` without a constraint). Prefers
  * `<table>_id` / `<table>Id` (and the singular form), then a column that
  * shares the inventory id name, then a unique `*_id` column. Never picks the
- * child's own `id` primary key.
+ * child's own surrogate primary key.
  */
 export function suggestJoinColumn(
   mainTable: string,
   mainIdColumn: string,
   childColumns: IntrospectedColumn[],
 ): string | null {
-  const mainNorm = normalizeIdent(mainTable);
-  const mainSingularNorm =
-    mainNorm.endsWith('s') && mainNorm.length > 1 ? mainNorm.slice(0, -1) : mainNorm;
+  const hasSingleKey = childColumns.filter((col) => col.isPrimaryKey).length === 1;
 
   let tableIdMatch: string | undefined;
   let sharedIdMatch: string | undefined;
   const idLike: string[] = [];
 
   for (const col of childColumns) {
-    if (col.isPrimaryKey && normalizeIdent(col.name) === 'id') continue;
+    if (col.isPrimaryKey && SURROGATE_KEY.test(col.name)) continue;
 
-    const stem = stemWithoutId(col.name);
-    if (looksLikeJoinColumn(col.name) && (stem === mainNorm || stem === mainSingularNorm)) {
+    if (isKeyNamedFor(col.name, mainTable)) {
       tableIdMatch ??= col.name;
       continue;
     }
@@ -586,7 +629,8 @@ export function suggestJoinColumn(
       sharedIdMatch ??= col.name;
       continue;
     }
-    if (looksLikeJoinColumn(col.name)) idLike.push(col.name);
+    // `media.media_id` identifies the media row, not a listing.
+    if (looksLikeJoinColumn(col.name) && !(col.isPrimaryKey && hasSingleKey)) idLike.push(col.name);
   }
 
   if (tableIdMatch) return tableIdMatch;
@@ -640,6 +684,28 @@ export function suggestRelations(
     });
   }
 
+  // Photos can also hang off a key on the listing itself
+  // (`products.image_id` -> `media.id`). Only a key named for photos is
+  // accepted by default; `product_id` -> a table with images is offered.
+  for (const group of byConstraint.values()) {
+    if (group[0]!.fromTable !== mainTable || group[0]!.toTable === mainTable) continue;
+    const fk = pickRepresentativePair(group);
+    const photoTable = fk && tables.find((t) => t.name === fk.toTable);
+    if (!fk || !photoTable || classifyRelationType(photoTable) !== 'images') continue;
+
+    // `brands.website_url` is a URL column, but nothing here says photo.
+    const names = [fk.fromColumn, photoTable.name, ...photoTable.columns.map((c) => c.name)];
+    if (!names.some((name) => PHOTO_NAME.test(name))) continue;
+    suggestions.push({
+      table: photoTable.name,
+      foreignKeyColumn: fk.toColumn,
+      toColumn: fk.fromColumn,
+      relationType: 'images',
+      confidence: PHOTO_NAME.test(fk.fromColumn) ? 'high' : 'low',
+      fromListing: true,
+    });
+  }
+
   return suggestions;
 }
 
@@ -681,7 +747,9 @@ function singularName(name: string): string {
 function pickLookupNameColumn(table: IntrospectedTable, keyColumn: string): string | undefined {
   const singular = normalizeIdent(singularName(table.name));
   const columns = table.columns.filter(
-    (column) => column.name !== keyColumn && (isTextColumn(column) || column.isEnum === true),
+    (column) =>
+      column.name !== keyColumn &&
+      (isTextColumn(column) || column.isEnum === true || column.translationLanguages !== undefined),
   );
   const patterns = [
     (name: string) => /^(name|title|label)$/i.test(name),
@@ -1416,7 +1484,7 @@ export function suggestSearchableColumns(
   const suggestions: SearchableColumnSuggestion[] = [];
 
   for (const col of columns) {
-    if (!isTextColumn(col)) continue;
+    if (!isTextColumn(col) && !col.translationLanguages) continue;
 
     const matchesPattern = SEARCHABLE_PATTERNS.some((p) => p.test(col.name));
     const isIdentifier = IDENTIFIER_SEARCHABLE_PATTERNS.some((p) => p.test(col.name));
@@ -1459,7 +1527,7 @@ export function suggestFilterableColumns(
     if (!mappedName) continue;
 
     const isNumeric = NUMERIC_TYPES.has(col.type.toLowerCase());
-    const isText = isTextColumn(col);
+    const isText = isTextColumn(col) || col.translationLanguages !== undefined;
     const isBoolean = ['boolean', 'bool'].includes(col.type.trim().toLowerCase());
     // PostgreSQL reports enums as USER-DEFINED (citext is already `isText`).
     // The live `=` branch casts these with `::text ILIKE`, so color / fuelType

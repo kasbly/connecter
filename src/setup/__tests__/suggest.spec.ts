@@ -1,7 +1,21 @@
 import { describe, it, expect, vi } from 'vitest';
 
 const { knexMock } = vi.hoisted(() => ({ knexMock: vi.fn() }));
-vi.mock('knex', () => ({ default: knexMock }));
+
+// Reads run inside a transaction; send them all to the pool's `raw` mock.
+vi.mock('knex', () => ({
+  default: () => {
+    const db = knexMock() as { raw: (sql: string, bindings?: unknown) => unknown };
+    return {
+      ...db,
+      transaction: async (run: (trx: unknown) => unknown) =>
+        run({
+          raw: (sql: string, bindings?: unknown) =>
+            sql.startsWith('SET LOCAL') ? undefined : db.raw(sql, bindings),
+        }),
+    };
+  },
+}));
 
 import { introspectDatabase } from '../introspect.js';
 import {
@@ -30,6 +44,7 @@ import {
   isTextColumn,
   classifyRelationType,
   suggestJoinColumn,
+  suggestReferenceColumn,
   isListingUrlColumn,
   isMinorUnitColumnName,
 } from '../suggest.js';
@@ -1032,6 +1047,78 @@ describe('yes/no status columns (#44475)', () => {
     expect(
       suggestSoldColumn([col('sold', 'integer'), col('is_hidden', 'boolean')]),
     ).toBeUndefined();
+  });
+});
+
+describe('a listing that points at its photo (#44690)', () => {
+  const table = (name: string, columns: string[]): IntrospectedTable => ({
+    name,
+    kind: 'table',
+    rowCount: 1,
+    columns: columns.map((column) => col(column, 'text', column === 'id')),
+  });
+  const keyTo = (toTable: string, fromColumn: string): ForeignKeyInfo => ({
+    constraintName: `products_${fromColumn}_fkey`,
+    fromTable: 'products',
+    fromColumn,
+    toTable,
+    toColumn: 'id',
+  });
+  const suggest = (parent: IntrospectedTable, column: string) =>
+    suggestRelations('products', [parent], [keyTo(parent.name, column)]);
+
+  it('offers products.image_id -> media.url as photos joined on that key', () => {
+    expect(suggest(table('media', ['id', 'url']), 'image_id')).toEqual([
+      {
+        table: 'media',
+        foreignKeyColumn: 'id',
+        toColumn: 'image_id',
+        relationType: 'images',
+        confidence: 'high',
+        fromListing: true,
+      },
+    ]);
+  });
+
+  it('does not accept by default a key that is not named for photos', () => {
+    expect(suggest(table('categories', ['id', 'image_url']), 'category_id')).toMatchObject([
+      { confidence: 'low' },
+    ]);
+  });
+
+  it.each(['website_url', 'logo_url'])('does not offer brands.%s as photos', (column) => {
+    expect(suggest(table('brands', ['id', 'name', column]), 'brand_id')).toEqual([]);
+  });
+
+  it('never defaults to a surrogate primary key as the join column', () => {
+    expect(
+      suggestJoinColumn('products', 'id', [col('media_id', 'integer', true), col('url')]),
+    ).toBeNull();
+    expect(
+      suggestJoinColumn('products', 'uuid', [col('uuid', 'uuid', true), col('url')]),
+    ).toBeNull();
+    // A one-to-one table keyed by the listing is still a join.
+    expect(
+      suggestJoinColumn('products', 'id', [col('product_id', 'integer', true), col('url')]),
+    ).toBe('product_id');
+  });
+
+  it('matches a child primary key only to a listing column that points at it', () => {
+    const reference = (parentColumns: string[], child: IntrospectedTable) =>
+      suggestReferenceColumn({
+        parentColumns: parentColumns.map((column) => col(column)),
+        childColumn: 'id',
+        idColumn: 'id',
+        mainTable: 'variants',
+        childTable: child,
+      });
+
+    expect(reference(['id', 'product_id'], table('products', ['id', 'image_url']))).toBe(
+      'product_id',
+    );
+    expect(reference(['id', 'image_id'], table('media', ['id', 'url']))).toBe('image_id');
+    expect(reference(['id', 'title'], table('media', ['id', 'url']))).toBeNull();
+    expect(reference(['id', 'image_id', 'photo_id'], table('media', ['id', 'url']))).toBeNull();
   });
 });
 

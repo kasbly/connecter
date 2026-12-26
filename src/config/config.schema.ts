@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { findStatusValueConflicts } from '../mapping/field-mapper.js';
 import { isPlainColumn } from '../mapping/through-relation.js';
+import { LANGUAGE_CODE_PATTERN, TRANSLATED_COLUMN_PATTERN } from '../mapping/translated-text.js';
 
 const defaultStatusValues = {
   ACTIVE: ['ACTIVE', 'active'],
@@ -118,6 +119,7 @@ const relationSchema = z.object({
   searchable: z.boolean().optional(),
   publishAs: z.string().optional(),
   lookup: z.boolean().optional(),
+  translated: z.boolean().optional(),
   through: z
     .object({
       table: postgresIdentifierSchema,
@@ -133,7 +135,7 @@ const relationSchema = z.object({
     .optional(),
 });
 
-const inventoryResourceSchema = z.object({
+const inventoryResourceObjectSchema = z.object({
   schema: postgresIdentifierSchema.default('public'),
   table: postgresIdentifierSchema,
   baseFilter: z.string().optional(),
@@ -205,6 +207,13 @@ const inventoryResourceSchema = z.object({
   unknownStatusPolicy: z.enum(['DRAFT', 'RESERVED', 'SOLD', 'EXPIRED']).default('DRAFT'),
   attributes: z.record(z.string(), z.string()).optional(),
   searchableColumns: z.array(z.string()).optional(),
+  translatedColumns: z
+    .array(z.string().regex(TRANSLATED_COLUMN_PATTERN, 'must be one column name'))
+    .optional(),
+  publishLanguage: z
+    .string()
+    .regex(LANGUAGE_CODE_PATTERN, 'must be a language code, such as ar, en or pt-BR')
+    .optional(),
   filterableColumns: z.record(z.string(), filterableColumnSchema).optional(),
   skippedLookups: z.array(z.string()).optional(),
   skippedJoins: z.array(z.string()).optional(),
@@ -251,6 +260,19 @@ const inventoryResourceSchema = z.object({
       }
     })
     .optional(),
+});
+
+const inventoryResourceSchema = inventoryResourceObjectSchema.superRefine((resource, ctx) => {
+  const translates =
+    Boolean(resource.translatedColumns?.length) ||
+    Object.values(resource.relations ?? {}).some((relation) => relation.translated);
+  if (translates && !resource.publishLanguage) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['publishLanguage'],
+      message: 'is required to publish translated columns, such as publishLanguage: ar',
+    });
+  }
 });
 
 const resourcesSchema = z.object({

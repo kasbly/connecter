@@ -1,8 +1,28 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { knexMock } = vi.hoisted(() => ({ knexMock: vi.fn() }));
+const { knexMock, localSettingMock, transactionConfigMock } = vi.hoisted(() => ({
+  knexMock: vi.fn(),
+  localSettingMock: vi.fn(),
+  transactionConfigMock: vi.fn(),
+}));
 
-vi.mock('knex', () => ({ default: knexMock }));
+// Each pool gets a transaction whose reads go to that pool's `raw` mock;
+// `SET LOCAL` statements are recorded apart.
+vi.mock('knex', () => ({
+  default: (options: unknown) => {
+    const db = knexMock(options) as { raw: (...args: unknown[]) => unknown };
+    return {
+      ...db,
+      transaction: async (run: (trx: unknown) => unknown, config: unknown) => {
+        transactionConfigMock(config);
+        return run({
+          raw: (...args: unknown[]) =>
+            String(args[0]).startsWith('SET LOCAL') ? localSettingMock(...args) : db.raw(...args),
+        });
+      },
+    };
+  },
+}));
 
 import {
   compareSetupTablesByRowCount,
@@ -146,6 +166,7 @@ describe('setup table choice order', () => {
 describe('introspectDatabase', () => {
   beforeEach(() => {
     knexMock.mockReset();
+    localSettingMock.mockReset();
   });
 
   it.each(['table', 'view', 'materialized view'] as const)(
@@ -251,39 +272,25 @@ describe('introspectDatabase', () => {
     expect(result.retriedWithTls).toBe(true);
   });
 
-  it('uses a read-only PostgreSQL pool with a statement timeout', async () => {
-    const db = {
-      raw: vi
-        .fn()
-        .mockResolvedValueOnce(undefined)
-        .mockResolvedValueOnce({ rows: [] })
-        .mockResolvedValueOnce({ rows: [] }),
-    };
-    knexMock.mockReturnValueOnce(db);
+  it('reads inside read-only transactions and sends no session-level SET (#44689)', async () => {
+    const rawMock = vi.fn().mockResolvedValue({ rows: [] });
+    knexMock.mockReturnValueOnce({ raw: rawMock });
+    transactionConfigMock.mockClear();
 
-    await introspectDatabase(connection);
+    await introspectDatabase({ ...connection, schema: 'shop "west"' });
 
-    const knexOptions = knexMock.mock.calls[0]![0] as {
-      pool: {
-        afterCreate: (
-          conn: { query: (sql: string, cb: (error: unknown) => void) => void },
-          done: (error: unknown) => void,
-        ) => void;
-      };
-    };
-    const query = vi.fn((_sql: string, callback: (error: unknown) => void) => callback(null));
-    const done = vi.fn();
-    knexOptions.pool.afterCreate({ query }, done);
-
-    expect(query).toHaveBeenNthCalledWith(
-      1,
-      'SET default_transaction_read_only = ON',
-      expect.any(Function),
-    );
-    expect(query).toHaveBeenNthCalledWith(
-      2,
-      `SET statement_timeout = ${SETUP_STATEMENT_TIMEOUT_MS}`,
-      done,
+    const knexOptions = knexMock.mock.calls[0]![0] as Record<string, unknown>;
+    expect(knexOptions).not.toHaveProperty('pool');
+    expect(knexOptions).not.toHaveProperty('searchPath');
+    expect(rawMock).toHaveBeenCalledTimes(3);
+    expect(transactionConfigMock.mock.calls).toEqual(Array(3).fill([{ readOnly: true }]));
+    expect(localSettingMock.mock.calls).toEqual(
+      Array(3)
+        .fill([
+          [`SET LOCAL statement_timeout = ${SETUP_STATEMENT_TIMEOUT_MS}`],
+          ['SET LOCAL search_path TO "shop ""west"""'],
+        ])
+        .flat(),
     );
   });
 
@@ -318,7 +325,7 @@ describe('introspectDatabase', () => {
 
     const result = await introspectDatabase({ ...connection, schema: 'catalog' });
 
-    expect(knexMock).toHaveBeenCalledWith(expect.objectContaining({ searchPath: ['catalog'] }));
+    expect(localSettingMock).toHaveBeenCalledWith('SET LOCAL search_path TO "catalog"');
     expect(db.raw).toHaveBeenNthCalledWith(
       2,
       expect.stringContaining('FROM information_schema.tables'),
@@ -394,7 +401,7 @@ describe('introspectDatabase', () => {
 
     const { result } = await introspectDatabase({ ...connection, schema });
 
-    expect(knexMock).toHaveBeenCalledWith(expect.objectContaining({ searchPath: [schema] }));
+    expect(localSettingMock).toHaveBeenCalledWith(`SET LOCAL search_path TO "${schema}"`);
     expect(db.raw).toHaveBeenNthCalledWith(
       2,
       expect.stringContaining('FROM information_schema.tables'),

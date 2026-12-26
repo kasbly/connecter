@@ -118,6 +118,8 @@ export interface RelationConfig {
    * any entry; `category` also fills the listing's category with the first.
    */
   through?: RelationThroughConfig;
+  /** The `flatten` column is a translation object; see `publishLanguage`. */
+  translated?: boolean;
 }
 
 /**
@@ -154,6 +156,12 @@ export interface InventoryResourceConfig {
   unknownStatusPolicy?: UnknownStatusPolicy;
   attributes?: Record<string, string>;
   searchableColumns?: string[];
+  /**
+   * Listing columns holding one JSON object per value, keyed by language code.
+   * `publishLanguage` is published and filtered; search matches every language.
+   */
+  translatedColumns?: string[];
+  publishLanguage?: string;
   filterableColumns?: Record<string, FilterableColumnConfig>;
   relations?: Record<string, RelationConfig>;
   /** Listing columns whose lookup the merchant declined, so a setup rerun keeps that answer. */
