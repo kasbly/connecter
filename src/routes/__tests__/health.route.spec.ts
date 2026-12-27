@@ -765,7 +765,7 @@ describe('health route', () => {
     await app.close();
   });
 
-  it('stays healthy when the first sampled page is fully invalid but the second page has a valid row', async () => {
+  it('stays healthy when the newest rows are fully invalid but the other end of the catalog is valid (#44910)', async () => {
     const app = Fastify();
     const dbAdapter = createHealthAdapter(true);
     vi.mocked(dbAdapter.query)
@@ -778,6 +778,8 @@ describe('health route', () => {
       })
       .mockResolvedValueOnce({
         rows: [
+          // Small catalogs overlap the two samples; counted once.
+          { id: '2', title: 'Also bad import row', price: null },
           { id: '3', title: 'Valid listing', price: 999 },
           { id: '4', title: 'Another bad row', price: 'SAR 50' },
         ],
@@ -787,9 +789,9 @@ describe('health route', () => {
 
     const response = await app.inject({ method: 'GET', url: '/diagnostics' });
 
-    // A contiguous bad import batch fills exactly the first `updatedAt DESC`
-    // page while the rest of a large catalog is fine — that must not take
-    // GET /inventory offline for every listing (#25983).
+    // A bad import batch of any size fills the newest end of `updatedAt DESC`
+    // while the rest of a large catalog is fine — that must not take
+    // GET /inventory offline for every listing (#25983, #44910).
     expect(response.statusCode).toBe(200);
     expect(response.json()).toMatchObject({
       status: 'ok',
@@ -800,15 +802,15 @@ describe('health route', () => {
       2,
       'inventory',
       [],
-      { page: 2, pageSize: 20 },
-      expect.any(Object),
+      { page: 1, pageSize: 20 },
+      { column: 'id', direction: 'asc' },
       undefined,
       expect.any(Array),
     );
     await app.close();
   });
 
-  it('fails the resource when both the first and second sampled pages are fully invalid', async () => {
+  it('fails the resource when the samples from both ends are fully invalid', async () => {
     const app = Fastify();
     const dbAdapter = createHealthAdapter(true);
     vi.mocked(dbAdapter.query)
@@ -824,7 +826,7 @@ describe('health route', () => {
 
     const response = await app.inject({ method: 'GET', url: '/diagnostics' });
 
-    // Every row on both pages fails the same way — a systematic mapping
+    // Every row in both samples fails the same way — a systematic mapping
     // break (e.g. price pointed at a text column) — so the resource must
     // still be reported misconfigured rather than served as healthy.
     expect(response.statusCode).toBe(503);
@@ -835,7 +837,7 @@ describe('health route', () => {
     await app.close();
   });
 
-  it('fails the resource when every sampled row on both pages carries a malformed relation image value', async () => {
+  it('fails the resource when every sampled row in both samples carries a malformed relation image value', async () => {
     const app = Fastify();
     const dbAdapter = createHealthAdapter(true);
     vi.mocked(dbAdapter.query)
@@ -886,13 +888,13 @@ describe('health route', () => {
 
     const response = await app.inject({ method: 'GET', url: '/diagnostics' });
 
-    // Every row on both pages has a relation image value whose shape the
+    // Every row in both samples has a relation image value whose shape the
     // mapper cannot interpret (a broken JSON array string), which the wire
     // contract rejects as malformed (a numeric id or object shape would
-    // instead be advisory-unservable, see #28747 / #27421). Evaluating page 2
-    // against page 1's relation data (keyed by ids "1"/"2") would resolve
-    // every page-2 lookup to no relation rows, hide the malformed value, and
-    // let the probe fail open exactly where this second-page check exists to
+    // instead be advisory-unservable, see #28747 / #27421). Evaluating the second
+    // sample against the first one's relation data (keyed by ids "1"/"2") would resolve
+    // every one of its lookups to no relation rows, hide the malformed value, and
+    // let the probe fail open exactly where this second sample exists to
     // catch it (residual of #25983).
     expect(response.statusCode).toBe(503);
     expect(response.json()).toMatchObject({
@@ -1398,7 +1400,7 @@ describe('health route', () => {
     await app.close();
   });
 
-  it('reports a statement-timeout second-page probe failure as "transient" (#31280)', async () => {
+  it('reports a statement-timeout second-sample probe failure as "transient" (#31280)', async () => {
     const app = Fastify();
     const timeoutError = Object.assign(new Error('canceling statement due to statement timeout'), {
       code: '57014',

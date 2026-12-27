@@ -680,3 +680,133 @@ describe('unwritable audit directory at startup', () => {
     }
   });
 });
+
+// #44908: the limiter's check is a route-level `onRequest` hook, so an app-level
+// key guard on that hook answered 401 before the request was ever counted. Only
+// the assembled app can show the order.
+describe('rate limiting of unauthenticated requests', () => {
+  async function buildLimitedApp(auditFile?: string) {
+    const config = connectorConfigSchema.parse({
+      version: 1,
+      auth: { apiKeys: [{ key: 'test-key', label: 'test' }] },
+      database: {
+        type: 'postgres',
+        host: 'database.internal',
+        database: 'inventory',
+        user: 'connector',
+        password: 'password',
+      },
+      resources: {
+        inventory: {
+          table: 'cars',
+          idColumn: 'id',
+          fields: { externalId: 'id', title: 'title', price: 'price', currency: "'SAR'" },
+        },
+      },
+      rateLimit: { maxRequests: 3, windowSeconds: 60 },
+      audit: auditFile ? { enabled: true, filePath: auditFile } : { enabled: false },
+    });
+    const dbAdapter: DatabaseAdapter = {
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      query: vi.fn().mockResolvedValue({ rows: [], total: 0, totalIsCapped: false }),
+      queryById: vi.fn(),
+      queryRelation: vi.fn(),
+      probeSearchableColumns: vi.fn(),
+      healthCheck: vi.fn().mockResolvedValue(true),
+      introspect: vi.fn(),
+    };
+    return buildApp({ config, dbAdapter });
+  }
+
+  async function statuses(
+    app: Awaited<ReturnType<typeof buildApp>>,
+    url: string,
+    apiKey: string | undefined,
+    count: number,
+  ): Promise<number[]> {
+    const codes: number[] = [];
+    for (let request = 0; request < count; request++) {
+      const response = await app.inject({
+        method: 'GET',
+        url,
+        headers: apiKey === undefined ? {} : { 'x-api-key': apiKey },
+      });
+      codes.push(response.statusCode);
+    }
+    return codes;
+  }
+
+  it.each([
+    ['a wrong key', 'wrong-key', '/inventory'],
+    ['no key', undefined, '/inventory'],
+    ['a wrong key on an unknown path', 'wrong-key', '/unknown'],
+    ['no key on an unknown path', undefined, '/unknown'],
+  ])('answers 429 once requests with %s pass the limit', async (_label, apiKey, url) => {
+    const app = await buildLimitedApp();
+    try {
+      expect(await statuses(app, url, apiKey, 5)).toEqual([401, 401, 401, 429, 429]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('counts rejected requests on known and unknown paths against one limit', async () => {
+    const app = await buildLimitedApp();
+    try {
+      expect(await statuses(app, '/inventory', 'wrong-key', 2)).toEqual([401, 401]);
+      expect(await statuses(app, '/unknown', 'wrong-key', 2)).toEqual([401, 429]);
+      expect(await statuses(app, '/inventory', 'test-key', 1)).toEqual([429]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('limits a valid key to the full budget, on known and unknown paths', async () => {
+    const app = await buildLimitedApp();
+    try {
+      expect(await statuses(app, '/inventory', 'test-key', 2)).toEqual([200, 200]);
+      expect(await statuses(app, '/unknown', 'test-key', 2)).toEqual([404, 429]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('holds wrong-key /audit-log requests to the /audit-log cap', async () => {
+    const app = await buildLimitedApp();
+    try {
+      const codes = await statuses(app, '/audit-log', 'wrong-key', 11);
+      expect(codes).toEqual([...Array.from({ length: 10 }, () => 401), 429]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('keeps the key label on an audited 429 and marks a rejected key unknown', async () => {
+    const auditDir = await mkdtemp(join(tmpdir(), 'kasbly-connector-audit-'));
+    const auditFile = join(auditDir, 'audit.log');
+    const app = await buildLimitedApp(auditFile);
+    try {
+      await statuses(app, '/inventory', 'test-key', 4);
+      await statuses(app, '/inventory', 'wrong-key', 1);
+    } finally {
+      await app.close();
+    }
+
+    try {
+      const entries = (await readFile(auditFile, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as AuditEntry);
+      expect(entries.map((entry) => [entry.status, entry.apiKey])).toEqual([
+        [200, 'test'],
+        [200, 'test'],
+        [200, 'test'],
+        [429, 'test'],
+        [429, 'unknown'],
+      ]);
+    } finally {
+      await rm(auditDir, { recursive: true, force: true });
+    }
+  });
+});

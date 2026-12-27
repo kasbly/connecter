@@ -3219,7 +3219,14 @@ async function collectTlsSettings(
 
 export function serializeEnvValue(value: string): string {
   if (!value.includes("'")) {
-    return `'${value}'`;
+    // Compose reads a last, unpaired `\'` as an escaped quote and runs into the next line (#44909).
+    if (!/(?<!\\)(?:\\\\)*\\$/.test(value)) return `'${value}'`;
+    // Unquoted, neither parser may unquote, trim, comment out or interpolate any of it.
+    if (!/^[\s"`]|[#$\r\n]/.test(value)) return value;
+    throw new Error(
+      'Environment value ends in a backslash and also starts with a space or quote, or contains #, $ ' +
+        'or a line break; no quoting works in both dotenv and Docker Compose env_file.',
+    );
   }
 
   // Backticks are dotenv-only quoting: Docker Compose's `env_file` parser does

@@ -834,7 +834,8 @@ npm run validate
 
 - **Bounded read-only database access** — every read, in setup and at runtime, runs in its own `READ ONLY` transaction with a `SET LOCAL` statement timeout (configurable at runtime). No session-level setting is left on the connection, so this also holds behind a pooler in transaction mode (PgBouncer)
 - **API key authentication** — timing-safe comparison on every request (except `/health`)
-- **Rate limiting** — configurable per-IP request limits, keyed on the real client IP (see below)
+- **Rate limiting** — configurable per-IP request limits, keyed on the real client IP (see below);
+  requests with a wrong or missing API key count too
 - **No SQL/stack trace exposure** — errors return generic messages to clients
 - **Audit trail** — every API request logged with timestamp, method, query, response time, and client IP
 

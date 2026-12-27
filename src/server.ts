@@ -2,7 +2,7 @@ import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import rateLimit from '@fastify/rate-limit';
 import type { ConnectorConfig } from './config/config.types.js';
 import type { DatabaseAdapter } from './db/adapter.interface.js';
-import { createApiKeyGuard, isApiKeyExempt } from './auth/api-key.guard.js';
+import { createApiKeyGuard, findMatchingKey, isApiKeyExempt } from './auth/api-key.guard.js';
 import { AuditService } from './audit/audit.service.js';
 import { getClientIp } from './middleware/client-ip.js';
 import { buildRateLimitOptions } from './middleware/rate-limiter.js';
@@ -55,8 +55,21 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     buildRateLimitOptions(config.rateLimit, config.server.trustedProxies),
   );
 
-  // API key auth (skip /health)
-  app.addHook('onRequest', createApiKeyGuard(config.auth));
+  // The plugin attaches its check to each registered route only, so unknown
+  // paths need it here or they would take unlimited key guesses (401 vs 404).
+  const limitUnknownRoute = app.rateLimit();
+  app.addHook('onRequest', async function (request, reply) {
+    if (request.is404) await limitUnknownRoute.call(this, request, reply);
+  });
+
+  // API key auth (skip /health). Must stay on a later hook than `onRequest`:
+  // the limiter's check is a route-level `onRequest` hook, which runs after
+  // every app-level one whatever the registration order, so a guard there would
+  // answer 401 before the request was ever counted.
+  const apiKeyGuard = createApiKeyGuard(config.auth);
+  app.addHook('preParsing', (request, reply, _payload, done) => {
+    apiKeyGuard(request, reply, done);
+  });
 
   // Global error handler — never expose SQL or stack traces
   app.setErrorHandler((error: Error & { code?: string; statusCode?: number }, _request, reply) => {
@@ -92,12 +105,20 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       auditItems?: number;
     };
 
+    // A 429 is sent before the key guard runs, so match the key here to keep the
+    // caller's label on throttled requests.
+    const presentedKey = request.headers['x-api-key'];
+    const presentedKeyLabel =
+      typeof presentedKey === 'string'
+        ? findMatchingKey(presentedKey, config.auth.apiKeys)?.label
+        : undefined;
+
     auditService.log({
       ts: new Date().toISOString(),
       method: request.method,
       path,
       query: request.query as Record<string, unknown>,
-      apiKey: auditRequest.apiKeyLabel ?? 'unknown',
+      apiKey: auditRequest.apiKeyLabel ?? presentedKeyLabel ?? 'unknown',
       status: reply.statusCode,
       items: auditRequest.auditItems ?? 0,
       ms: reply.elapsedTime,

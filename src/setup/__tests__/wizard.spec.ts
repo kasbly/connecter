@@ -1236,7 +1236,7 @@ describe('loadExistingSetupConfig', () => {
 });
 
 describe('serializeEnvValue', () => {
-  it.each(['p@ss#word', 'my pass ', 'a"b#c', "a'b#c", 'a$b'])(
+  it.each(['p@ss#word', 'my pass ', 'a"b#c', "a'b#c", 'a$b', 'S3cret\\', 'a b"c\\', 'a#$b\\\\'])(
     'round-trips dotenv-significant value %j',
     (value) => {
       expect(parse(`DB_PASSWORD=${serializeEnvValue(value)}\n`).DB_PASSWORD).toBe(value);
@@ -1250,6 +1250,19 @@ describe('serializeEnvValue', () => {
     expect(serializeEnvValue("R3ad'Only!")).toBe('"R3ad\'Only!"');
     expect(serializeEnvValue("R3ad'Only!")).not.toContain('`');
   });
+
+  it('leaves a value ending in an unpaired backslash unquoted so Compose can read .env (#44909)', () => {
+    expect(mergeEnvironmentFile('', { DB_PASSWORD: 'S3cret\\', API_KEY: 'k' })).toBe(
+      "DB_PASSWORD=S3cret\\\nAPI_KEY='k'\n",
+    );
+  });
+
+  it.each([' a\\', '"a\\', '`a\\', 'a#b\\', 'a$b\\', 'a\nb\\'])(
+    'throws for %j, which ends in a backslash and cannot be written unquoted either',
+    (value) => {
+      expect(() => serializeEnvValue(value)).toThrow(/ends in a backslash/);
+    },
+  );
 
   it.each(['a\'b"c', "a'b\\c", "a'b$c", "R3ad'Only$2024"])(
     'throws instead of writing an unparseable value %j when a single quote collides with a double quote, backslash or dollar sign',
@@ -9636,11 +9649,11 @@ describe('runWizard', () => {
     });
 
     it('saves and announces nothing when .env would not read back the promoted key', async () => {
-      // The trailing backslash lets dotenv read past the closing quote to the comment's apostrophe.
+      // The trailing backslashes let dotenv read past the closing quote to the comment's apostrophe.
       await retireOverEnv(
         (env) =>
           `${env.replace(/^CONNECTOR_API_KEY=.*$/m, "$&\n# the operators'")}` +
-          'CONNECTOR_API_KEY_PENDING=kc_promoted\\\n',
+          'CONNECTOR_API_KEY_PENDING=kc_promoted\\\\\n',
         async ({ rerun, directory, edited, consoleLog }) => {
           await expect(rerun).rejects.toThrow('would not read back the chosen API keys');
 

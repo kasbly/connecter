@@ -284,13 +284,13 @@ export async function probeInventoryResource(
   // inspect the same listing (#23588).
   const sampleSort = getDefaultSort(resourceConfig);
 
-  const runProbeQuery = (conditions: QueryCondition[], pageSize: number, page = 1) =>
+  const runProbeQuery = (conditions: QueryCondition[], pageSize: number, sort = sampleSort) =>
     resourceConfig.schema
       ? dbAdapter.query(
           resourceConfig.table,
           conditions,
-          { page, pageSize },
-          sampleSort,
+          { page: 1, pageSize },
+          sort,
           resourceConfig.baseFilter,
           selectColumns,
           resourceConfig.schema,
@@ -298,8 +298,8 @@ export async function probeInventoryResource(
       : dbAdapter.query(
           resourceConfig.table,
           conditions,
-          { page, pageSize },
-          sampleSort,
+          { page: 1, pageSize },
+          sort,
           resourceConfig.baseFilter,
           selectColumns,
         );
@@ -412,11 +412,11 @@ export async function probeInventoryResource(
   }
 
   // Loads relation rows keyed by relationName -> parent reference value for a
-  // given row batch. Called once for the page-1 sample below and, on the
-  // fully-invalid-first-page path, again for the page-2 sample: relation data
-  // fetched for one page's parent ids is empty for another page's rows, which
-  // makes every relation-sourced value on that other page resolve to nothing
-  // and pass a check it should fail (residual of #25983).
+  // given row batch. Called once for the first sample below and, when that one
+  // is fully invalid, again for the second: relation data fetched for one
+  // sample's parent ids is empty for another's rows, which makes every
+  // relation-sourced value there resolve to nothing and pass a check it should
+  // fail (residual of #25983).
   const loadRelationData = async (
     batch: Record<string, unknown>[],
   ): Promise<Map<string, Map<string, Record<string, unknown>[]>>> => {
@@ -532,21 +532,20 @@ export async function probeInventoryResource(
     let violations = evaluateRows(rows, relationData);
 
     if (violations.length === rows.length) {
-      // One fully-invalid page is not enough evidence on its own: a
-      // contiguous bad import batch can fill exactly one `updatedAt DESC`
-      // page (the health-probe sample) while the other ~19,980 listings in a
-      // large catalog are fine. Sample the next page, same sort, before
-      // concluding the resource itself is broken — only a second
-      // fully-invalid page still proves a systematic mapping break (e.g.
-      // price pointed at a text column, which fails every row on every
-      // page) (#25983). That verdict must be evaluated against the page-2
-      // rows' own relation data, not page 1's: reusing page 1's relation map
-      // resolves every page-2 relation lookup to nothing, so a broken
-      // relation-sourced image value silently passes and the probe fails
-      // open exactly where this second sample exists to catch it.
+      // One fully-invalid page is not enough evidence on its own: a bad import
+      // batch of any size fills the newest end of the default sort while the
+      // rest of the catalog is fine (#25983, #44910). Take the second sample
+      // from the other end, by id: reversing the recency sort would return the
+      // same rows when every timestamp is tied or NULL. Only a second
+      // fully-invalid sample proves a systematic mapping break (e.g. price
+      // pointed at a text column). Judge it against its own relation rows, or a
+      // broken relation-sourced value silently passes (#26345).
       let nextRows: Record<string, unknown>[];
       try {
-        ({ rows: nextRows } = await runProbeQuery([], DEFAULT_PAGE_SIZE, 2));
+        ({ rows: nextRows } = await runProbeQuery([], DEFAULT_PAGE_SIZE, {
+          column: resourceConfig.idColumn,
+          direction: 'asc',
+        }));
       } catch (error) {
         throw wrapProbeError(
           error,
@@ -555,6 +554,11 @@ export async function probeInventoryResource(
         );
       }
       assertUniqueSampleIds(nextRows);
+      // The two samples overlap in a small catalog; count each listing once.
+      const rowId = (row: Record<string, unknown>) =>
+        String(resolveColumnValue(row, resourceConfig.idColumn) ?? '');
+      const sampledIds = new Set(rows.map(rowId));
+      nextRows = nextRows.filter((row) => !sampledIds.has(rowId(row)));
       const nextViolations =
         nextRows.length > 0 ? evaluateRows(nextRows, await loadRelationData(nextRows)) : [];
 
