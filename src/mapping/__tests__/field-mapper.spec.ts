@@ -15,6 +15,7 @@ import {
   normalizeStatusValue,
   resolveColumnValue,
   resolveInventoryStatus,
+  statusValueCaseFoldSql,
   toStatusValueToken,
   validateInventoryItemWireContract,
 } from '../field-mapper.js';
@@ -539,6 +540,16 @@ describe('mapRowToInventoryItem', () => {
         new Map(),
       ).status,
     ).toBe('ACTIVE');
+  });
+
+  // A Turkish `lower()` turns `I` into `ı`, so both sides fold `I` and `ı` to `i`.
+  it('reads I, dotless i and i as one letter in status values (#45334)', () => {
+    for (const value of ['SATILDI', 'Satıldı', 'satildi']) {
+      expect(normalizeStatusValue(value)).toBe('satildi');
+    }
+    const sql = statusValueCaseFoldSql('status');
+    expect(sql).toContain(`'I', 'i'), chr(CASE getdatabaseencoding() WHEN 'UTF8' THEN 305 `);
+    expect(sql.indexOf("'I', 'i')")).toBeGreaterThan(sql.indexOf('lower('));
   });
 
   it('agrees with the filter direction on a statusValues block that omits ACTIVE', () => {

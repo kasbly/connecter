@@ -24,6 +24,7 @@ import {
   DEFAULT_PAGE_SIZE,
   getDefaultSort,
   excludeRelationFromSearch,
+  getFilterOnlyRelationExpressions,
   getRelationSearchExpressions,
   getSearchableColumns,
   getUnsearchableRelationNames,
@@ -346,6 +347,19 @@ export async function probeInventoryResource(
     }
   };
 
+  // `searchable: false` keeps a relation out of the search probe, but its filter
+  // runs the same join, so each one is tested alone and left out on `42883`.
+  const probeFilterOnlyRelations = async () => {
+    for (const { name, expression } of getFilterOnlyRelationExpressions(resourceConfig)) {
+      try {
+        await probeRelationSearch(expression);
+        restoreRelationToSearch(resourceConfig, name);
+      } catch (error) {
+        if (errorCode(error) === '42883') excludeRelationFromSearch(resourceConfig, name);
+      }
+    }
+  };
+
   // Re-probes each flattened relation's search subquery alone after the
   // combined probe failed with `42883`, and removes the ones that fail the
   // same way. Returns false when no relation was at fault, so the original
@@ -368,6 +382,7 @@ export async function probeInventoryResource(
   try {
     ({ rows } = await runProbeQuery([], DEFAULT_PAGE_SIZE));
     await restoreRepairedSearchRelations();
+    await probeFilterOnlyRelations();
     searchableColumns = getSearchableColumns(resourceConfig);
     // Selecting a searchable or filter column only proves it exists. Real
     // search and string filters emit `::text ILIKE`, and range filters use a

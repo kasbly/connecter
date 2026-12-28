@@ -135,6 +135,7 @@ function mockWizardProbeFailureSetup(
   schema = 'merchant_data',
   updatedAtType = 'bigint',
   isoTextUpdatedAt = false,
+  relation: Pick<IntrospectedTable, 'kind' | 'partitioned'> = { kind: 'view' },
 ) {
   const mapUpdatedAt = Boolean(epoch) || isoTextUpdatedAt;
   const db = Object.assign(vi.fn(), {
@@ -200,7 +201,7 @@ function mockWizardProbeFailureSetup(
       tables: [
         {
           name: tableName,
-          kind: 'view',
+          ...relation,
           rowCount: 40,
           columns: [
             { name: 'sku', type: 'text', nullable: false, isPrimaryKey: compositeKey },
@@ -7476,50 +7477,71 @@ describe('runWizard', () => {
     }
   });
 
-  it('reports a statement-timeout probe honestly, prints the index hint, and exits unsuccessfully', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
-    const previousDirectory = process.cwd();
-    const db = mockWizardProbeFailureSetup();
-    resourceProbeMocks.probeInventoryResource.mockRejectedValueOnce(
-      Object.assign(
-        new Error(
-          'Inventory resource probe failed for table "available_products": statement timeout',
-        ),
-        {
-          code: '57014',
-        },
-      ),
-    );
-    const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-
-    try {
-      process.chdir(directory);
-      await expect(runWizard()).rejects.toThrow('statement timeout');
-
-      expect(consoleError).toHaveBeenCalledWith(
-        expect.stringContaining('Cannot save configuration: inventory probe failed:'),
+  it.each([
+    ['table', { kind: 'table' }, 'CREATE INDEX CONCURRENTLY kasbly'],
+    ['materialized view', { kind: 'materialized view' }, 'CREATE INDEX CONCURRENTLY kasbly'],
+    ['table', { kind: 'table', partitioned: true }, 'CREATE INDEX kasbly'],
+    ['view', { kind: 'view' }, undefined],
+  ] as const)(
+    'reports a probe timeout with index advice for a %s: %o',
+    async (_, relation, sql) => {
+      const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
+      const previousDirectory = process.cwd();
+      const db = mockWizardProbeFailureSetup(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        relation,
       );
-      expect(consoleError).not.toHaveBeenCalledWith(
-        expect.stringContaining('inventory sample violates the wire contract'),
-      );
-      expect(consoleLog).toHaveBeenCalledWith(
-        expect.stringContaining(
-          'CREATE INDEX CONCURRENTLY kasbly_connector_sort_idx ON "merchant_data".' +
-            '"available_products" ("sku" DESC NULLS LAST);',
+      resourceProbeMocks.probeInventoryResource.mockRejectedValueOnce(
+        Object.assign(
+          new Error(
+            'Inventory resource probe failed for table "available_products": statement timeout',
+          ),
+          {
+            code: '57014',
+          },
         ),
       );
-      expect(existsSync(join(directory, '.env'))).toBe(false);
-      expect(existsSync(join(directory, 'connector.config.yml'))).toBe(false);
-      expect(resourceProbeMocks.adapter.disconnect).toHaveBeenCalledOnce();
-      expect(db.destroy).toHaveBeenCalledOnce();
-    } finally {
-      consoleLog.mockRestore();
-      consoleError.mockRestore();
-      process.chdir(previousDirectory);
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
+      const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+      try {
+        process.chdir(directory);
+        await expect(runWizard()).rejects.toThrow('statement timeout');
+
+        expect(consoleError).toHaveBeenCalledWith(
+          expect.stringContaining('Cannot save configuration: inventory probe failed:'),
+        );
+        expect(consoleError).not.toHaveBeenCalledWith(
+          expect.stringContaining('inventory sample violates the wire contract'),
+        );
+        const output = consoleLog.mock.calls.join('\n');
+        if (sql) {
+          expect(output).toContain(
+            `${sql}_connector_sort_idx ON "merchant_data"."available_products" ("sku" DESC NULLS LAST);`,
+          );
+        } else {
+          expect(output).not.toContain('CREATE INDEX');
+          expect(output).toContain('is a view, which PostgreSQL cannot index');
+        }
+        expect(output.includes('blocks writes')).toBe('partitioned' in relation);
+        expect(existsSync(join(directory, '.env'))).toBe(false);
+        expect(existsSync(join(directory, 'connector.config.yml'))).toBe(false);
+        expect(resourceProbeMocks.adapter.disconnect).toHaveBeenCalledOnce();
+        expect(db.destroy).toHaveBeenCalledOnce();
+      } finally {
+        consoleLog.mockRestore();
+        consoleError.mockRestore();
+        process.chdir(previousDirectory);
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('fails setup with an error instead of returning when a required field ends up unmapped', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));

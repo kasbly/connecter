@@ -6,6 +6,8 @@ export const SETUP_STATEMENT_TIMEOUT_MS = 10_000;
 export interface IntrospectedTable {
   name: string;
   kind: 'table' | 'view' | 'materialized view';
+  /** A partitioned parent: `kind` stays `table`, but it takes no `CREATE INDEX CONCURRENTLY`. */
+  partitioned?: boolean;
   /**
    * Planner estimate of live rows (`pg_class.reltuples`, or the sum of
    * partition-leaf estimates). Null when that estimate is unknown: the
@@ -423,7 +425,15 @@ export async function introspectTables(
     );
     const rowCount = resolveIntrospectedRowCount(tableRow.kind, countResult.rows[0]);
 
-    tables.push({ name: tableName, kind: tableRow.kind, rowCount, columns });
+    const partitioned = countResult.rows[0]?.partitioned === true;
+
+    tables.push({
+      name: tableName,
+      kind: tableRow.kind,
+      ...(partitioned ? { partitioned } : {}),
+      rowCount,
+      columns,
+    });
   }
 
   return tables;

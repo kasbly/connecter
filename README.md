@@ -329,6 +329,10 @@ The index serves a timestamp, date or numeric last-updated column. A `text` or
 index can serve, so every page sorts the whole table; expose a real timestamp
 through a view to avoid that.
 
+A view cannot be indexed: put the index on the underlying table's sort column,
+or select a materialized view. A partitioned table rejects `CONCURRENTLY`, so
+run the statement without it; it blocks writes while the index builds.
+
 The connector runs with `default_transaction_read_only = ON`, so it can never
 create this index itself — run it against your database by hand.
 

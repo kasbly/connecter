@@ -738,6 +738,23 @@ describe('introspectDatabase', () => {
     expect(result.tables[0]!.columns.map((column) => column.name)).toEqual(['id', 'title']);
   });
 
+  it.each([true, false])('carries the partitioned flag of a table: %s', async (partitioned) => {
+    const db = {
+      raw: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM information_schema.tables')) {
+          return { rows: [{ name: 'listings', kind: 'table' }] };
+        }
+        if (sql.includes('c.reltuples::bigint AS estimate')) return { rows: [{ partitioned }] };
+        return { rows: [] };
+      }),
+    };
+    knexMock.mockReturnValueOnce(db);
+
+    const { result } = await introspectDatabase({ ...connection, schema: 'catalog' });
+
+    expect(result.tables[0]!.partitioned).toBe(partitioned || undefined);
+  });
+
   it('excludes child partitions and cloned foreign keys from relation discovery', async () => {
     const db = {
       raw: vi

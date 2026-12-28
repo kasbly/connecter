@@ -106,9 +106,14 @@ export function restoreRelationToSearch(config: InventoryResourceConfig, name: s
   unsearchableRelations.get(config)?.delete(name);
 }
 
-/** Relation names the probe removed from search because their join cannot compile. */
+/**
+ * Relation names the probe removed from search because their join cannot compile.
+ * A `searchable: false` relation is not listed: it was never searched.
+ */
 export function getUnsearchableRelationNames(config: InventoryResourceConfig): string[] {
-  return [...(unsearchableRelations.get(config) ?? [])];
+  return [...(unsearchableRelations.get(config) ?? [])].filter(
+    (name) => config.relations?.[name]?.searchable !== false,
+  );
 }
 
 /**
@@ -184,6 +189,10 @@ function relationSubquery(
 
 type EffectiveFilter = FilterableColumnConfig | { column: string; type: 'any' };
 
+function publishesRelationFilter(relation: RelationConfig): boolean {
+  return Boolean(relation.lookup || (relation.through && relation.flatten));
+}
+
 /**
  * A `filter.<publishAs>` for each lookup relation, comparing the same value the
  * listing publishes, and for each list read through a join table, matching any
@@ -195,9 +204,7 @@ function getRelationFilterColumns(
   const filters: Record<string, EffectiveFilter> = {};
   const excludedNames = unsearchableRelations.get(config);
   for (const [name, relation] of Object.entries(config.relations ?? {})) {
-    if (!(relation.lookup || (relation.through && relation.flatten)) || excludedNames?.has(name)) {
-      continue;
-    }
+    if (!publishesRelationFilter(relation) || excludedNames?.has(name)) continue;
     const subquery = relationSubquery(config, relation, 'filter');
     if (!subquery) continue;
     filters[relation.publishAs ?? name] = relation.lookup
@@ -205,6 +212,21 @@ function getRelationFilterColumns(
       : { column: `SELECT ${subquery}`, type: 'any' };
   }
   return filters;
+}
+
+/** A relation's search subquery as a standalone scalar expression the health probe can test. */
+function relationSearchExpression(
+  config: InventoryResourceConfig,
+  relation: RelationConfig,
+): string | null {
+  const subquery = relationSubquery(config, relation, 'search');
+  if (!subquery) return null;
+
+  return (
+    `COALESCE((SELECT string_agg(${RELATION_SEARCH_ALIAS}_bounded.value, ' ') FROM (` +
+    `SELECT ${subquery} ` +
+    `LIMIT ${RELATION_ROWS_PER_PARENT_LIMIT}) AS ${RELATION_SEARCH_ALIAS}_bounded), '')`
+  );
 }
 
 /**
@@ -225,19 +247,25 @@ export function getRelationSearchExpressions(
     if (!relation.flatten || relation.searchable === false) continue;
     if ((excludedNames?.has(name) ?? false) !== excluded) continue;
 
-    const subquery = relationSubquery(config, relation, 'search');
-    if (!subquery) continue;
-
-    expressions.push({
-      name,
-      expression:
-        `COALESCE((SELECT string_agg(${RELATION_SEARCH_ALIAS}_bounded.value, ' ') FROM (` +
-        `SELECT ${subquery} ` +
-        `LIMIT ${RELATION_ROWS_PER_PARENT_LIMIT}) AS ${RELATION_SEARCH_ALIAS}_bounded), '')`,
-    });
+    const expression = relationSearchExpression(config, relation);
+    if (expression) expressions.push({ name, expression });
   }
 
   return expressions;
+}
+
+/**
+ * The same expression for each `searchable: false` relation that still
+ * publishes a filter: its join runs on a filtered read, so it needs testing too.
+ */
+export function getFilterOnlyRelationExpressions(
+  config: InventoryResourceConfig,
+): { name: string; expression: string }[] {
+  return Object.entries(config.relations ?? {}).flatMap(([name, relation]) => {
+    if (relation.searchable !== false || !publishesRelationFilter(relation)) return [];
+    const expression = relationSearchExpression(config, relation);
+    return expression ? [{ name, expression }] : [];
+  });
 }
 
 /**

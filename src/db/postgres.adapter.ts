@@ -26,7 +26,7 @@ import {
   isTextTypeName,
 } from '../mapping/instant-text.js';
 import { throughRelationSource } from '../mapping/through-relation.js';
-import { arabicFoldFor } from '../mapping/search-fold.js';
+import { arabicFoldFor, defaultCollationTextSql, dotlessIFoldSql } from '../mapping/search-fold.js';
 import { translatedTextSql } from '../mapping/translated-text.js';
 import {
   fallbackPriceExpression,
@@ -247,10 +247,14 @@ function escapeLikePattern(value: unknown): string {
  * one bound pattern, shared by search, string filters and the health probe
  * (which passes no `term`, so it checks every fold). The pattern is folded in a
  * subquery so it is computed once, not per row. Folding deletes only marks and
- * tatweel, so `LIKE` escapes survive it.
+ * tatweel, so `LIKE` escapes survive it. `turkicCasing` adds the dotless-i fold,
+ * only where the database needs it: a folded column cannot use its index.
  */
-function foldedIlike(textExpression: string, term?: string): string {
-  const fold = arabicFoldFor(term);
+function foldedIlike(textExpression: string, term?: string, turkicCasing = false): string {
+  const arabicFold = arabicFoldFor(term);
+  const fold = turkicCasing
+    ? (expression: string) => dotlessIFoldSql(arabicFold ? arabicFold(expression) : expression)
+    : arabicFold;
   if (!fold) return `${textExpression} ILIKE ? ESCAPE '\\'`;
   return `${fold(textExpression)} ILIKE (SELECT ${fold('?::text')}) ESCAPE '\\'`;
 }
@@ -261,13 +265,24 @@ function foldedIlike(textExpression: string, term?: string): string {
  * `::text` applying to the whole of a hand-written expression, not just its last
  * operand.
  */
-function searchableTextMatch(column: string, term?: string): string {
-  return foldedIlike(`(${escapeRawFragmentPlaceholders(column)})::text`, term);
+function searchableTextMatch(column: string, term?: string, turkicCasing?: boolean): string {
+  const text = defaultCollationTextSql(`(${escapeRawFragmentPlaceholders(column)})`);
+  return foldedIlike(text, term, turkicCasing);
 }
 
 /** `type: string` filter predicate; `::text` covers enum/uuid/date columns. */
-function stringFilterMatch(column: string, term?: string): string {
-  return foldedIlike(`${escapeRawFragmentPlaceholders(column)}::text`, term);
+function stringFilterMatch(column: string, term?: string, turkicCasing?: boolean): string {
+  const text = defaultCollationTextSql(escapeRawFragmentPlaceholders(column));
+  return foldedIlike(text, term, turkicCasing);
+}
+
+/** Whether a condition compares text with `ILIKE`, which follows the database's casing rules. */
+function isTextMatch({ operator, value }: QueryCondition): boolean {
+  return (
+    operator === 'ILIKE' ||
+    operator === 'ANY ILIKE' ||
+    (operator === '=' && typeof value === 'string')
+  );
 }
 
 /**
@@ -350,6 +365,8 @@ export class PostgresAdapter implements DatabaseAdapter {
   private readonly pooledConnections = new Map<string, PooledConnection>();
   /** See {@link PostgresAdapter.columnType}. */
   private readonly columnTypes = new Map<string, string>();
+  /** See {@link PostgresAdapter.hasTurkicCasing}. */
+  private turkicCasing: boolean | undefined;
 
   constructor(config: DatabaseConfig) {
     this.config = config;
@@ -431,6 +448,7 @@ export class PostgresAdapter implements DatabaseAdapter {
       await this.db.destroy();
       this.db = null;
       this.pooledConnections.clear();
+      this.turkicCasing = undefined;
     }
   }
 
@@ -455,6 +473,7 @@ export class PostgresAdapter implements DatabaseAdapter {
     db: Knex,
     conditions: QueryCondition[],
     baseFilter?: string,
+    turkicCasing = false,
   ): Knex.QueryBuilder {
     if (baseFilter) {
       queryBuilder = queryBuilder.whereRaw(`(${escapeRawFragmentPlaceholders(baseFilter)})`);
@@ -497,7 +516,8 @@ export class PostgresAdapter implements DatabaseAdapter {
         const matchesBlank = normalizedValues.some((value) => value === '');
         const placeholders = normalizedValues.map(() => '?').join(', ');
         const column = escapeRawFragmentPlaceholders(condition.column);
-        const comparison = `${statusValueCaseFoldSql(`btrim(${column}::text, ${STATUS_VALUE_BTRIM_CHARS_SQL})`)} ${condition.operator} (${placeholders})`;
+        const trimmed = `btrim(${defaultCollationTextSql(column)}, ${STATUS_VALUE_BTRIM_CHARS_SQL})`;
+        const comparison = `${statusValueCaseFoldSql(trimmed)} ${condition.operator} (${placeholders})`;
         const includeNull = condition.operator === 'IN' ? matchesBlank : !matchesBlank;
         queryBuilder = queryBuilder.whereRaw(
           includeNull ? `(${comparison} OR ${column} IS NULL)` : comparison,
@@ -506,9 +526,10 @@ export class PostgresAdapter implements DatabaseAdapter {
         continue;
       }
       if (condition.operator === 'ANY ILIKE') {
+        const text = defaultCollationTextSql('"__kasbly_any".value');
         queryBuilder = queryBuilder.whereRaw(
           `EXISTS (SELECT 1 FROM (${escapeRawFragmentPlaceholders(condition.column)}) AS "__kasbly_any" ` +
-            `WHERE ${foldedIlike('"__kasbly_any".value::text', String(condition.value))})`,
+            `WHERE ${foldedIlike(text, String(condition.value), turkicCasing)})`,
           [escapeLikePattern(condition.value)],
         );
         continue;
@@ -521,9 +542,8 @@ export class PostgresAdapter implements DatabaseAdapter {
       // `filterableColumns` entry of `type: string` mapped to one 500s with
       // `42883` (#26694).
       if (condition.operator === '=' && typeof condition.value === 'string') {
-        queryBuilder = queryBuilder.whereRaw(stringFilterMatch(condition.column, condition.value), [
-          escapeLikePattern(condition.value),
-        ]);
+        const match = stringFilterMatch(condition.column, condition.value, turkicCasing);
+        queryBuilder = queryBuilder.whereRaw(match, [escapeLikePattern(condition.value)]);
         continue;
       }
       // A column known not to be text is compared directly: the CASE forms below
@@ -622,7 +642,7 @@ export class PostgresAdapter implements DatabaseAdapter {
           for (let i = 0; i < groupConditions.length; i++) {
             const sc = groupConditions[i]!;
             const method = i === 0 ? 'whereRaw' : 'orWhereRaw';
-            this[method](searchableTextMatch(sc.column, String(sc.value)), [
+            this[method](searchableTextMatch(sc.column, String(sc.value), turkicCasing), [
               `%${escapeLikePattern(sc.value)}%`,
             ]);
           }
@@ -631,6 +651,20 @@ export class PostgresAdapter implements DatabaseAdapter {
     }
 
     return queryBuilder;
+  }
+
+  /**
+   * Whether the database lowercases `I` to something other than `i`, as Turkish
+   * and Azeri locales do. Read once: a database's locale cannot change.
+   */
+  private async hasTurkicCasing(): Promise<boolean> {
+    if (this.turkicCasing === undefined) {
+      const result = await this.read((trx) =>
+        trx.raw<{ rows: { turkic: boolean }[] }>(`SELECT lower('I') <> 'i' AS "turkic"`),
+      );
+      this.turkicCasing = result?.rows?.[0]?.turkic === true;
+    }
+    return this.turkicCasing;
   }
 
   /**
@@ -710,7 +744,8 @@ export class PostgresAdapter implements DatabaseAdapter {
     }
 
     const typed = await this.typedConditions(table, conditions, schema);
-    dataQuery = this.applyBaseFilterAndConditions(dataQuery, db, typed, baseFilter);
+    const turkic = typed.some(isTextMatch) && (await this.hasTurkicCasing());
+    dataQuery = this.applyBaseFilterAndConditions(dataQuery, db, typed, baseFilter, turkic);
 
     dataQuery = dataQuery
       .orderByRaw(buildOrderByClause(await this.nativeSort(table, sort, schema)))
@@ -737,7 +772,7 @@ export class PostgresAdapter implements DatabaseAdapter {
     let countRows: Knex.QueryBuilder = db
       .from(db.raw(qualifiedTable(schema, table)))
       .select(db.raw('1'));
-    countRows = this.applyBaseFilterAndConditions(countRows, db, typed, baseFilter);
+    countRows = this.applyBaseFilterAndConditions(countRows, db, typed, baseFilter, turkic);
     const countQuery = db.count('* as count').from(countRows.limit(countLimit).as('bounded_count'));
 
     // Run count and data queries in parallel, each on its own connection

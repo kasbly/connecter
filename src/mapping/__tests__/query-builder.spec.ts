@@ -779,12 +779,12 @@ describe('buildQuery', () => {
       baseConfig,
     );
     expect(result.conditions).toContainEqual({
-      column: `CASE WHEN btrim(price::text, ${BTRIM_CHARS}) ~ '^[+-]{0,1}([0-9]+(\\.[0-9]*){0,1}|\\.[0-9]+)([eE][+-]{0,1}[0-9]+){0,1}$' THEN btrim(price::text, ${BTRIM_CHARS})::numeric END`,
+      column: `CASE WHEN btrim(price::text COLLATE "default", ${BTRIM_CHARS}) ~ '^[+-]{0,1}([0-9]+(\\.[0-9]*){0,1}|\\.[0-9]+)([eE][+-]{0,1}[0-9]+){0,1}$' THEN btrim(price::text COLLATE "default", ${BTRIM_CHARS})::numeric END`,
       operator: '>=',
       value: 10000,
     });
     expect(result.conditions).toContainEqual({
-      column: `CASE WHEN btrim(price::text, ${BTRIM_CHARS}) ~ '^[+-]{0,1}([0-9]+(\\.[0-9]*){0,1}|\\.[0-9]+)([eE][+-]{0,1}[0-9]+){0,1}$' THEN btrim(price::text, ${BTRIM_CHARS})::numeric END`,
+      column: `CASE WHEN btrim(price::text COLLATE "default", ${BTRIM_CHARS}) ~ '^[+-]{0,1}([0-9]+(\\.[0-9]*){0,1}|\\.[0-9]+)([eE][+-]{0,1}[0-9]+){0,1}$' THEN btrim(price::text COLLATE "default", ${BTRIM_CHARS})::numeric END`,
       operator: '<=',
       value: 50000,
     });
@@ -793,12 +793,12 @@ describe('buildQuery', () => {
   it('generates guarded year range conditions (#29552)', () => {
     const result = buildQuery({ 'filter.minYear': '2020', 'filter.maxYear': '2022' }, baseConfig);
     expect(result.conditions).toContainEqual({
-      column: `CASE WHEN btrim(year::text, ${BTRIM_CHARS}) ~ '^[+-]{0,1}([0-9]+(\\.[0-9]*){0,1}|\\.[0-9]+)([eE][+-]{0,1}[0-9]+){0,1}$' THEN btrim(year::text, ${BTRIM_CHARS})::numeric END`,
+      column: `CASE WHEN btrim(year::text COLLATE "default", ${BTRIM_CHARS}) ~ '^[+-]{0,1}([0-9]+(\\.[0-9]*){0,1}|\\.[0-9]+)([eE][+-]{0,1}[0-9]+){0,1}$' THEN btrim(year::text COLLATE "default", ${BTRIM_CHARS})::numeric END`,
       operator: '>=',
       value: 2020,
     });
     expect(result.conditions).toContainEqual({
-      column: `CASE WHEN btrim(year::text, ${BTRIM_CHARS}) ~ '^[+-]{0,1}([0-9]+(\\.[0-9]*){0,1}|\\.[0-9]+)([eE][+-]{0,1}[0-9]+){0,1}$' THEN btrim(year::text, ${BTRIM_CHARS})::numeric END`,
+      column: `CASE WHEN btrim(year::text COLLATE "default", ${BTRIM_CHARS}) ~ '^[+-]{0,1}([0-9]+(\\.[0-9]*){0,1}|\\.[0-9]+)([eE][+-]{0,1}[0-9]+){0,1}$' THEN btrim(year::text COLLATE "default", ${BTRIM_CHARS})::numeric END`,
       operator: '<=',
       value: 2022,
     });
@@ -1369,7 +1369,7 @@ describe('priceFallback (#44473)', () => {
 
   it('takes the regular price when the sale price is empty or not above 0', () => {
     expect(effective('"sale_price"')).toBe(
-      `CASE WHEN "sale_price" IS NULL OR btrim("sale_price"::text, ${BTRIM_CHARS}) = '' ` +
+      `CASE WHEN "sale_price" IS NULL OR btrim("sale_price"::text COLLATE "default", ${BTRIM_CHARS}) = '' ` +
         `OR (${safeNumericRangeExpression('"sale_price"')}) <= 0 ` +
         `THEN ${safeNumericRangeExpression('"regular_price"')} ` +
         `ELSE ${safeNumericRangeExpression('"sale_price"')} END`,

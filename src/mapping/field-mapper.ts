@@ -7,6 +7,7 @@ import {
   type UnknownStatusPolicy,
 } from '../config/config.types.js';
 import { toPublishedInstantText } from './instant-text.js';
+import { dotlessIFoldSql } from './search-fold.js';
 import { isTranslatedColumn, pickTranslation } from './translated-text.js';
 import { z } from 'zod';
 
@@ -354,10 +355,12 @@ export const STATUS_VALUE_COMBINING_DOT_REPLACEMENT_SQL =
  * `toLowerCase()` emits `i` plus combining dot for dotted capital I;
  * PostgreSQL `lower()` on libc collations emits `i` alone, so an exact
  * `İLANDA` alias used to miss `filter.status=ACTIVE` and fall through to
- * the DRAFT `NOT IN` (#40409).
+ * the DRAFT `NOT IN` (#40409). `I` and `ı` fold to `i` first, because a Turkish
+ * `lower('ACTIVE')` is `actıve` (#45334).
  */
 export function statusValueCaseFoldSql(trimmedExpression: string): string {
-  return `replace(lower(replace(${trimmedExpression}, ${STATUS_VALUE_DOTTED_CAPITAL_I_SQL}, 'I')), ${STATUS_VALUE_COMBINING_DOT_SQL}, ${STATUS_VALUE_COMBINING_DOT_REPLACEMENT_SQL})`;
+  const undotted = `replace(${trimmedExpression}, ${STATUS_VALUE_DOTTED_CAPITAL_I_SQL}, 'I')`;
+  return `replace(lower(${dotlessIFoldSql(undotted)}), ${STATUS_VALUE_COMBINING_DOT_SQL}, ${STATUS_VALUE_COMBINING_DOT_REPLACEMENT_SQL})`;
 }
 
 /** Strip {@link STATUS_VALUE_TRIM_CHARS} from both ends — JS counterpart of the SQL `btrim`. */
@@ -386,10 +389,15 @@ export const UNMAPPED_STATUS_FALLBACK: InventoryStatus = 'ACTIVE';
 
 /**
  * Case-fold a status token so JavaScript and PostgreSQL `lower()` agree.
- * Unicode maps U+0130 to `i` + U+0307; glibc `lower()` maps it to `i`.
+ * Unicode maps U+0130 to `i` + U+0307; glibc `lower()` maps it to `i`. A
+ * Turkish `lower()` maps `I` to `ı`, so both sides read `ı` as `i`.
  */
 export function foldStatusCase(value: string): string {
-  return value.replaceAll('\u0130', 'I').toLowerCase().replaceAll('\u0307', '');
+  return value
+    .replaceAll('\u0130', 'I')
+    .replaceAll('\u0131', 'i')
+    .toLowerCase()
+    .replaceAll('\u0307', '');
 }
 
 /** The comparison key `resolveInventoryStatus` and the status filter use for one source value. */

@@ -423,6 +423,53 @@ describe('health route', () => {
     await app.close();
   });
 
+  it('ignores the filter of a `searchable: false` lookup whose join types are incomparable, without a warning (#45337)', async () => {
+    const dbAdapter = createHealthAdapter(true);
+    dbAdapter.queryRelation = vi.fn().mockResolvedValue(new Map());
+    const mismatch = Object.assign(new Error('operator does not exist: text = integer'), {
+      code: '42883',
+    });
+    let probeError: Error | undefined = mismatch;
+    dbAdapter.probeSearchableColumns = vi.fn(
+      async ({ columns }: { columns: string[] }): Promise<void> => {
+        if (probeError && columns.some((column) => column.includes('"brands"'))) throw probeError;
+      },
+    );
+    const resource = {
+      ...inventoryResource,
+      relations: {
+        brand: {
+          table: 'brands',
+          foreignKey: 'code',
+          referenceKey: 'brand_code',
+          fields: { name: 'name' },
+          flatten: 'name',
+          publishAs: 'make',
+          lookup: true,
+          searchable: false,
+        },
+      },
+    };
+    const filterMake = () => buildQuery({ 'filter.make': 'Toyota' }, resource);
+
+    const probe = await probeInventoryResource(dbAdapter, resource);
+
+    expect(filterMake()).toMatchObject({ conditions: [], ignoredFilters: ['make'] });
+    expect(probe.unsearchableRelations).toEqual([]);
+
+    // A transient failure proves nothing, so the filter stays out.
+    probeError = Object.assign(new Error('canceling statement due to statement timeout'), {
+      code: '57014',
+    });
+    await probeInventoryResource(dbAdapter, resource);
+    expect(filterMake().ignoredFilters).toEqual(['make']);
+
+    probeError = undefined;
+    await probeInventoryResource(dbAdapter, resource);
+    expect(filterMake().ignoredFilters).toEqual([]);
+    expect(filterMake().conditions).toHaveLength(1);
+  });
+
   it('keeps a rejected relation out of search until a later health refresh proves it repaired (#40220)', async () => {
     const app = Fastify();
     const dbAdapter = createHealthAdapter(true);

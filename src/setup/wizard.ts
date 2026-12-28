@@ -1124,7 +1124,7 @@ async function collectConfiguredRelation(options: {
 
 function printInventorySortIndexHint(
   schema: string,
-  table: string,
+  table: IntrospectedTable,
   idColumn: string,
   updatedAtColumn: string | undefined,
   updatedAtType: string,
@@ -1145,13 +1145,27 @@ function printInventorySortIndexHint(
     sortIndexColumn === idColumn
       ? `${quoteIfNeeded(sortIndexColumn)} DESC NULLS LAST`
       : `${quoteIfNeeded(sortIndexColumn)} DESC NULLS LAST, ${quoteIfNeeded(idColumn)} DESC`;
+  const relation = `${quoteIfNeeded(schema)}.${quoteIfNeeded(table.name)}`;
+  if (table.kind === 'view') {
+    console.log(
+      `   ${relation} is a view, which PostgreSQL cannot index. Index the underlying table on the ` +
+        `columns behind (${sortIndexClause}), or select a materialized view instead; without ` +
+        'a usable index, every inventory page sorts the whole view.',
+    );
+    console.log('');
+    return;
+  }
   console.log(
     '   Create this index so GET /inventory can use it (the connector is read-only and ' +
       'cannot create it itself); without it, every inventory page sorts the whole table:',
   );
+  // PostgreSQL refuses CONCURRENTLY on a partitioned parent.
+  if (table.partitioned) {
+    console.log('   This table is partitioned, so the statement blocks writes while it builds.');
+  }
   console.log(
-    `   CREATE INDEX CONCURRENTLY kasbly_connector_sort_idx ON ` +
-      `${quoteIfNeeded(schema)}.${quoteIfNeeded(table)} (${sortIndexClause});`,
+    `   CREATE INDEX ${table.partitioned ? '' : 'CONCURRENTLY '}kasbly_connector_sort_idx ON ` +
+      `${relation} (${sortIndexClause});`,
   );
   console.log('');
 }
@@ -2674,7 +2688,7 @@ export async function runWizard(): Promise<void> {
     if (isTransientProbeError(error)) {
       printInventorySortIndexHint(
         selectedSchema,
-        selectedTableName,
+        selectedTable,
         idColumn,
         updatedAtColumn,
         updatedAtType,
@@ -2883,7 +2897,7 @@ export async function runWizard(): Promise<void> {
   }
   printInventorySortIndexHint(
     selectedSchema,
-    selectedTableName,
+    selectedTable,
     idColumn,
     updatedAtColumn,
     updatedAtType,

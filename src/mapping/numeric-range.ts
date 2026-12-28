@@ -4,6 +4,7 @@ import {
   THREE_DECIMAL_CURRENCIES,
   ZERO_DECIMAL_CURRENCIES,
 } from './field-mapper.js';
+import { defaultCollationTextSql } from './search-fold.js';
 
 /**
  * PostgreSQL evaluates `AND` terms in an order of its choosing, so a regex
@@ -23,7 +24,7 @@ const NUMERIC_TEXT_PATTERN =
 export function safeNumericRangeExpression(column: string): string {
   // One-argument `btrim` only strips spaces; JavaScript's `Number()` (used when
   // publishing) also ignores tabs, CR/LF, NBSP and BOM, so trim the same set.
-  const textValue = `btrim(${column}::text, ${STATUS_VALUE_BTRIM_CHARS_SQL})`;
+  const textValue = `btrim(${defaultCollationTextSql(column)}, ${STATUS_VALUE_BTRIM_CHARS_SQL})`;
   return `CASE WHEN ${textValue} ~ '${NUMERIC_TEXT_PATTERN}' THEN ${textValue}::numeric END`;
 }
 
@@ -34,7 +35,7 @@ export function safeNumericRangeExpression(column: string): string {
 export function fallbackPriceExpression(column: string, fallback: string): string {
   const salePrice = safeNumericRangeExpression(column);
   return (
-    `CASE WHEN ${column} IS NULL OR btrim(${column}::text, ${STATUS_VALUE_BTRIM_CHARS_SQL}) = '' ` +
+    `CASE WHEN ${column} IS NULL OR btrim(${defaultCollationTextSql(column)}, ${STATUS_VALUE_BTRIM_CHARS_SQL}) = '' ` +
     `OR (${salePrice}) <= 0 THEN ${safeNumericRangeExpression(fallback)} ELSE ${salePrice} END`
   );
 }

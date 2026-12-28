@@ -38,8 +38,10 @@ function foldedStatusPredicate(
   operator: 'IN' | 'NOT IN',
   placeholders: string,
 ): string {
-  return `${statusValueCaseFoldSql(`btrim(${column}::text, ${STATUS_BTRIM_CHARS_SQL})`)} ${operator} (${placeholders})`;
+  return `${statusValueCaseFoldSql(`btrim(${column}::text COLLATE "default", ${STATUS_BTRIM_CHARS_SQL})`)} ${operator} (${placeholders})`;
 }
+
+const CASING_PROBE_SQL = `SELECT lower('I') <> 'i' AS "turkic"`;
 
 /** The `LIKE` predicate for `term`; with no term, the health probe's every-fold form. */
 function textMatch(expression: string, term?: string): string {
@@ -316,7 +318,7 @@ describe('PostgresAdapter searchable-column probe', () => {
 
     expect(rawMock).toHaveBeenCalledTimes(1);
     expect(rawMock).toHaveBeenCalledWith(
-      `SELECT 1 FROM "public"."cars" WHERE FALSE AND (${textMatch('(make)::text')} OR ${textMatch('("tags")::text')}) AND (published = true)`,
+      `SELECT 1 FROM "public"."cars" WHERE FALSE AND (${textMatch('(make)::text COLLATE "default"')} OR ${textMatch('("tags")::text COLLATE "default"')}) AND (published = true)`,
       ['%\\\\0probe%', '%\\\\0probe%'],
     );
   });
@@ -334,7 +336,7 @@ describe('PostgresAdapter searchable-column probe', () => {
     });
 
     expect(rawMock).toHaveBeenCalledWith(
-      `SELECT 1 FROM "catalog"."products" WHERE FALSE AND (${textMatch('(sku)::text')})`,
+      `SELECT 1 FROM "catalog"."products" WHERE FALSE AND (${textMatch('(sku)::text COLLATE "default"')})`,
       ['%\\\\0probe%'],
     );
   });
@@ -362,7 +364,7 @@ describe('PostgresAdapter searchable-column probe', () => {
     });
 
     expect(rawMock).toHaveBeenCalledWith(
-      `SELECT 1 FROM "public"."cars" WHERE FALSE AND (${textMatch('(make)::text')} OR ${textMatch('fuel::text')} OR ${textMatch('status::text')})`,
+      `SELECT 1 FROM "public"."cars" WHERE FALSE AND (${textMatch('(make)::text COLLATE "default"')} OR ${textMatch('fuel::text COLLATE "default"')} OR ${textMatch('status::text COLLATE "default"')})`,
       ['%\\\\0probe%', '%\\\\0probe%', '%\\\\0probe%'],
     );
   });
@@ -380,7 +382,7 @@ describe('PostgresAdapter searchable-column probe', () => {
     });
 
     expect(rawMock).toHaveBeenCalledWith(
-      `SELECT 1 FROM "public"."cars" WHERE FALSE AND (${textMatch('fuel::text')})`,
+      `SELECT 1 FROM "public"."cars" WHERE FALSE AND (${textMatch('fuel::text COLLATE "default"')})`,
       ['%\\\\0probe%'],
     );
   });
@@ -398,7 +400,7 @@ describe('PostgresAdapter searchable-column probe', () => {
     });
 
     expect(rawMock).toHaveBeenCalledWith(
-      `SELECT 1 FROM "public"."cars" WHERE FALSE AND (CASE WHEN btrim(model_year::text, ${STATUS_BTRIM_CHARS_SQL}) ~ '^[+-]{0,1}([0-9]+(\\.[0-9]*){0,1}|\\.[0-9]+)([eE][+-]{0,1}[0-9]+){0,1}$' THEN btrim(model_year::text, ${STATUS_BTRIM_CHARS_SQL})::numeric END IS NOT NULL)`,
+      `SELECT 1 FROM "public"."cars" WHERE FALSE AND (CASE WHEN btrim(model_year::text COLLATE "default", ${STATUS_BTRIM_CHARS_SQL}) ~ '^[+-]{0,1}([0-9]+(\\.[0-9]*){0,1}|\\.[0-9]+)([eE][+-]{0,1}[0-9]+){0,1}$' THEN btrim(model_year::text COLLATE "default", ${STATUS_BTRIM_CHARS_SQL})::numeric END IS NOT NULL)`,
       [],
     );
   });
@@ -421,7 +423,7 @@ describe('PostgresAdapter searchable-column probe', () => {
     });
 
     expect(rawMock).toHaveBeenCalledWith(
-      `SELECT 1 FROM "public"."cars" WHERE FALSE AND (${textMatch('(make)::text')}) AND (metadata \\? 'published')`,
+      `SELECT 1 FROM "public"."cars" WHERE FALSE AND (${textMatch('(make)::text COLLATE "default"')}) AND (metadata \\? 'published')`,
       ['%\\\\0probe%'],
     );
   });
@@ -1266,6 +1268,7 @@ function createRecordingKnex(options: {
   dataRows: Record<string, unknown>[];
   count: number;
   columnType?: string;
+  turkic?: boolean;
 }) {
   const captured: CompiledQuery[] = [];
   const db = realKnex({ client: 'pg' });
@@ -1280,6 +1283,7 @@ function createRecordingKnex(options: {
       if (compiled.sql.startsWith('SELECT pg_typeof(')) {
         return { rows: options.columnType ? [{ type: options.columnType }] : [] };
       }
+      if (compiled.sql === CASING_PROBE_SQL) return { rows: [{ turkic: options.turkic === true }] };
       const rows: Record<string, unknown>[] = compiled.sql.includes('count(*)')
         ? [{ count: String(options.count) }]
         : options.dataRows;
@@ -1311,11 +1315,13 @@ async function runListQuery(options: {
   skipCount?: boolean;
   selectColumns?: string[];
   columnType?: string;
+  turkic?: boolean;
 }) {
   const { db, captured } = createRecordingKnex({
     dataRows: options.dataRows ?? [],
     count: options.count,
     ...(options.columnType ? { columnType: options.columnType } : {}),
+    ...(options.turkic ? { turkic: true } : {}),
   });
   knexMock.mockReturnValueOnce(db as unknown as ReturnType<typeof knexMock>);
 
@@ -1339,7 +1345,10 @@ async function runListQuery(options: {
 
   const countQuery = captured.find((query) => query.sql.includes('count(*)'));
   const dataQuery = captured.find(
-    (query) => !query.sql.includes('count(*)') && !query.sql.startsWith('SELECT pg_typeof('),
+    (query) =>
+      !query.sql.includes('count(*)') &&
+      !query.sql.startsWith('SELECT pg_typeof(') &&
+      query.sql !== CASING_PROBE_SQL,
   );
   if (!dataQuery) {
     throw new Error(`Expected a data query, got: ${JSON.stringify(captured)}`);
@@ -1436,7 +1445,7 @@ describe('PostgresAdapter list count (#17420)', () => {
 
     expect(countQuery.sql).toContain('where (published = true) and year = ?');
     expect(countQuery.sql).toContain(
-      `((title)::text ILIKE ? ESCAPE '\\' or ("makeEn")::text ILIKE ? ESCAPE '\\')`,
+      `((title)::text COLLATE "default" ILIKE ? ESCAPE '\\' or ("makeEn")::text COLLATE "default" ILIKE ? ESCAPE '\\')`,
     );
     expect(countQuery.bindings).toEqual([2024, '%sonata%', '%sonata%', DEFAULT_COUNT_LIMIT, 1]);
     // Same predicates as the data query — the count must not silently widen or
@@ -1464,8 +1473,8 @@ describe('PostgresAdapter list count (#17420)', () => {
     // Two AND-ed parenthesized ILIKE groups — one per search term — not a
     // single flat OR of all four column/term ILIKE predicates.
     const expectedGroups =
-      `((title)::text ILIKE ? ESCAPE '\\' or ("makeEn")::text ILIKE ? ESCAPE '\\') and ` +
-      `((title)::text ILIKE ? ESCAPE '\\' or ("makeEn")::text ILIKE ? ESCAPE '\\')`;
+      `((title)::text COLLATE "default" ILIKE ? ESCAPE '\\' or ("makeEn")::text COLLATE "default" ILIKE ? ESCAPE '\\') and ` +
+      `((title)::text COLLATE "default" ILIKE ? ESCAPE '\\' or ("makeEn")::text COLLATE "default" ILIKE ? ESCAPE '\\')`;
     expect(dataQuery.sql).toContain(expectedGroups);
     expect(countQuery.sql).toContain(expectedGroups);
     expect(dataQuery.bindings.slice(0, 4)).toEqual([
@@ -1502,7 +1511,7 @@ describe('PostgresAdapter list count (#17420)', () => {
 
     const { countQuery, dataQuery } = await runListQuery({ count: 1, conditions });
     const featureSearch =
-      '(COALESCE((SELECT string_agg(__kasbly_search_relation_bounded.value, \' \') FROM (SELECT __kasbly_search_relation.name::text AS value FROM "public"."CarFeature" AS __kasbly_search_relation WHERE __kasbly_search_relation.carId = "public"."Car".id ORDER BY __kasbly_search_relation.carId ASC NULLS LAST, (__kasbly_search_relation.name)::text ASC NULLS LAST LIMIT 100) AS __kasbly_search_relation_bounded), \'\'))::text ILIKE ? ESCAPE \'\\\'';
+      '(COALESCE((SELECT string_agg(__kasbly_search_relation_bounded.value, \' \') FROM (SELECT __kasbly_search_relation.name::text AS value FROM "public"."CarFeature" AS __kasbly_search_relation WHERE __kasbly_search_relation.carId = "public"."Car".id ORDER BY __kasbly_search_relation.carId ASC NULLS LAST, (__kasbly_search_relation.name)::text ASC NULLS LAST LIMIT 100) AS __kasbly_search_relation_bounded), \'\'))::text COLLATE "default" ILIKE ? ESCAPE \'\\\'';
 
     expect(dataQuery.sql).toContain(featureSearch);
     expect(countQuery.sql).toContain(featureSearch);
@@ -1519,8 +1528,8 @@ describe('PostgresAdapter list count (#17420)', () => {
       dataRows: [{ id: '1', price: 10, color: 'White' }],
     });
 
-    expect(dataQuery.sql).toContain(`color::text ILIKE ? ESCAPE '\\'`);
-    expect(countQuery.sql).toContain(`color::text ILIKE ? ESCAPE '\\'`);
+    expect(dataQuery.sql).toContain(`color::text COLLATE "default" ILIKE ? ESCAPE '\\'`);
+    expect(countQuery.sql).toContain(`color::text COLLATE "default" ILIKE ? ESCAPE '\\'`);
     expect(dataQuery.sql).not.toContain('color = ?');
     expect(countQuery.sql).not.toContain('color = ?');
     // ILIKE with no %/_ wildcards is exact equality, case-insensitive (#25604).
@@ -1536,7 +1545,7 @@ describe('PostgresAdapter list count (#17420)', () => {
 
     const { countQuery, dataQuery } = await runListQuery({ count: 1, conditions });
 
-    const match = textMatch('color::text', String.raw`50%_off\white`);
+    const match = textMatch('color::text COLLATE "default"', String.raw`50%_off\white`);
     expect(dataQuery.sql).toContain(match);
     expect(countQuery.sql).toContain(match);
     expect(dataQuery.bindings[0]).toBe(String.raw`50\%\_off\\white`);
@@ -1556,8 +1565,8 @@ describe('PostgresAdapter list count (#17420)', () => {
       dataRows: [{ id: '1', price: 10, fuel: 'Petrol' }],
     });
 
-    expect(dataQuery.sql).toContain(`fuel::text ILIKE ? ESCAPE '\\'`);
-    expect(countQuery.sql).toContain(`fuel::text ILIKE ? ESCAPE '\\'`);
+    expect(dataQuery.sql).toContain(`fuel::text COLLATE "default" ILIKE ? ESCAPE '\\'`);
+    expect(countQuery.sql).toContain(`fuel::text COLLATE "default" ILIKE ? ESCAPE '\\'`);
     expect(dataQuery.bindings[0]).toBe('petrol');
     expect(countQuery.bindings[0]).toBe('petrol');
   });
@@ -1582,7 +1591,7 @@ describe('PostgresAdapter list count (#17420)', () => {
       ],
     });
 
-    const guardedYear = `CASE WHEN btrim(model_year::text, ${STATUS_BTRIM_CHARS_SQL}) ~ '^[+-]{0,1}([0-9]+(\\.[0-9]*){0,1}|\\.[0-9]+)([eE][+-]{0,1}[0-9]+){0,1}$' THEN btrim(model_year::text, ${STATUS_BTRIM_CHARS_SQL})::numeric END`;
+    const guardedYear = `CASE WHEN btrim(model_year::text COLLATE "default", ${STATUS_BTRIM_CHARS_SQL}) ~ '^[+-]{0,1}([0-9]+(\\.[0-9]*){0,1}|\\.[0-9]+)([eE][+-]{0,1}[0-9]+){0,1}$' THEN btrim(model_year::text COLLATE "default", ${STATUS_BTRIM_CHARS_SQL})::numeric END`;
     expect(dataQuery.sql).toContain(`${guardedYear} >= ?`);
     expect(dataQuery.sql).toContain(`${guardedYear} <= ?`);
     expect(countQuery.sql).toContain(`${guardedYear} >= ?`);
@@ -2119,7 +2128,7 @@ describe('PostgresAdapter list count (#17420)', () => {
     // A tab-padded `9` publishes as 9 SAR via `Number()`; one-arg btrim left the tab
     // behind, failed the regex and made the row vanish from range filters and sorts.
     const expression = safeNumericRangeExpression('price');
-    const trimmed = `btrim(price::text, ${STATUS_BTRIM_CHARS_SQL})`;
+    const trimmed = `btrim(price::text COLLATE "default", ${STATUS_BTRIM_CHARS_SQL})`;
     expect(expression).toBe(
       `CASE WHEN ${trimmed} ~ '^[+-]{0,1}([0-9]+(\\.[0-9]*){0,1}|\\.[0-9]+)([eE][+-]{0,1}[0-9]+){0,1}$' THEN ${trimmed}::numeric END`,
     );
@@ -2215,7 +2224,7 @@ describe('PostgresAdapter list count (#17420)', () => {
 
     const { countQuery, dataQuery } = await runListQuery({ count: 1, conditions });
 
-    const match = textMatch('(title)::text', String.raw`50%_off\sale`);
+    const match = textMatch('(title)::text COLLATE "default"', String.raw`50%_off\sale`);
     expect(countQuery.sql).toContain(match);
     expect(dataQuery.sql).toContain(match);
     expect(countQuery.bindings[0]).toBe(String.raw`%50\%\_off\\sale%`);
@@ -2413,14 +2422,14 @@ describe('PostgresAdapter `?` in a mapped column name (#36834)', () => {
     });
 
     expect(dataQuery.sql).toContain('select id, "In Stock\\?" from');
-    expect(dataQuery.sql).toContain('"In Stock\\?"::text ILIKE ?');
+    expect(dataQuery.sql).toContain('"In Stock\\?"::text COLLATE "default" ILIKE ?');
     expect(dataQuery.sql).toContain(foldedStatusPredicate('"Main\\?"', 'IN', '?'));
     expect(dataQuery.sql).toContain('"Has Power\\?" >= ?');
-    expect(dataQuery.sql).toContain('("Title\\?")::text ILIKE ?');
+    expect(dataQuery.sql).toContain('("Title\\?")::text COLLATE "default" ILIKE ?');
     expect(dataQuery.sql).not.toContain('pg_typeof("Has Power\\?")');
     expect(dataQuery.sql).toContain('order by "In Stock\\?" ASC NULLS LAST, "Id\\?" DESC');
     expect(dataQuery.bindings).toEqual(['yes', 'a', 3, '%x%', 20]);
-    expect(countQuery.sql).toContain('"In Stock\\?"::text ILIKE ?');
+    expect(countQuery.sql).toContain('"In Stock\\?"::text COLLATE "default" ILIKE ?');
     // Every remaining unescaped `?` is a real binding.
     const unescaped = (sql: string) => (sql.match(/(?<!\\)\?/g) ?? []).length;
     expect(unescaped(dataQuery.sql)).toBe(dataQuery.bindings.length);
@@ -2497,11 +2506,11 @@ describe('PostgresAdapter `?` in a mapped column name (#36834)', () => {
     const [sql, bindings] = rawMock.mock.calls[0] as [string, string[]];
     const wire = wireSql(sql, bindings);
     expect(wire.count).toBe(2);
-    expect(wire.sql).toContain('("Notes?")::text, ');
-    expect(wire.sql).toContain('"In Stock?"::text, ');
+    expect(wire.sql).toContain('("Notes?")::text COLLATE "default", ');
+    expect(wire.sql).toContain('"In Stock?"::text COLLATE "default", ');
     expect(wire.sql).toContain('$1::text');
     expect(wire.sql).toContain('$2::text');
-    expect(wire.sql).toContain('btrim("Power?"::text, ');
+    expect(wire.sql).toContain('btrim("Power?"::text COLLATE "default", ');
   });
 
   it('escapes the column in the distinct-value scan', async () => {
@@ -2734,7 +2743,7 @@ describe('PostgresAdapter join tables (#44472)', () => {
     );
 
     expect(whereRaw).toHaveBeenCalledWith(
-      `EXISTS (SELECT 1 FROM (SELECT name AS value FROM tags) AS "__kasbly_any" WHERE ${textMatch('"__kasbly_any".value::text', '50%')})`,
+      `EXISTS (SELECT 1 FROM (SELECT name AS value FROM tags) AS "__kasbly_any" WHERE ${textMatch('"__kasbly_any".value::text COLLATE "default"', '50%')})`,
       ['50\\%'],
     );
   });
@@ -2757,7 +2766,7 @@ describe('PostgresAdapter Arabic spelling folding (#44693)', () => {
     const fold = (input: string) =>
       `replace(replace(replace(replace(replace(regexp_replace(${input}, ${MARKS}, '', 'g'), ` +
       `'أ', 'ا'), 'إ', 'ا'), 'آ', 'ا'), '\u0671', 'ا'), 'ة', 'ه')`;
-    const expected = `${fold('(title)::text')} ILIKE (SELECT ${fold('?::text')}) ESCAPE '\\'`;
+    const expected = `${fold('(title)::text COLLATE "default"')} ILIKE (SELECT ${fold('?::text')}) ESCAPE '\\'`;
     expect(readableFold(dataQuery.sql)).toContain(expected);
     expect(readableFold(countQuery.sql)).toContain(expected);
     expect(dataQuery.bindings[0]).toBe('%ساعه%');
@@ -2771,14 +2780,14 @@ describe('PostgresAdapter Arabic spelling folding (#44693)', () => {
       `'ى', 'ي'), '\u0661', '1'), '\u06F1', '1'), '\u0665', '5'), '\u06F5', '5')`;
     // The Latin-digit term holds one Arabic letter, so marks are folded too.
     expect(readableFold(dataQuery.sql)).toContain(
-      `${fold('(title)::text')} ILIKE (SELECT ${fold('?::text')})`,
+      `${fold('(title)::text COLLATE "default"')} ILIKE (SELECT ${fold('?::text')})`,
     );
   });
 
   it.each(['sonata', '\u0640'])('compares %j as typed, with plain ILIKE', async (term) => {
     const { dataQuery } = await search(term);
 
-    expect(dataQuery.sql).toContain(`(title)::text ILIKE ? ESCAPE '\\'`);
+    expect(dataQuery.sql).toContain(`(title)::text COLLATE "default" ILIKE ? ESCAPE '\\'`);
     expect(dataQuery.sql).not.toContain('replace(');
   });
 
@@ -2799,7 +2808,7 @@ describe('PostgresAdapter Arabic spelling folding (#44693)', () => {
       conditions: [{ column: 'color', operator: '=', value }],
     });
 
-    expect(dataQuery.sql).toContain(textMatch('color::text', value));
+    expect(dataQuery.sql).toContain(textMatch('color::text COLLATE "default"', value));
     expect(dataQuery.sql).toContain('replace(');
     expect(dataQuery.bindings[0]).toBe(value);
   });
@@ -2815,6 +2824,56 @@ describe('PostgresAdapter Arabic spelling folding (#44693)', () => {
     const probeSql = String(rawMock.mock.calls[0]?.[0]);
     const probed = probeSql.slice(probeSql.indexOf('AND (') + 'AND ('.length, -1);
     expect(dataQuery.sql).toContain(probed);
+  });
+});
+
+describe('PostgresAdapter collations and Turkish casing (#45334, #45335)', () => {
+  const conditions: QueryCondition[] = [
+    { column: 'title', operator: 'ILIKE', value: 'kia', _group: 'kia' },
+    { column: 'make', operator: '=', value: 'Kia' },
+    { column: 'SELECT name AS value FROM tags', operator: 'ANY ILIKE', value: 'gps' },
+  ];
+  const texts = ['(title)::text', 'make::text', '"__kasbly_any".value::text'].map(
+    (text) => `${text} COLLATE "default"`,
+  );
+  const dotlessFold = (input: string) =>
+    `replace(replace(${input}, 'I', 'i'), chr(CASE getdatabaseencoding() WHEN 'UTF8' THEN 305 ` +
+    `WHEN 'LATIN5' THEN 253 WHEN 'WIN1254' THEN 253 ELSE 73 END), 'i')`;
+
+  it('folds I and dotless i in search and filters on a Turkish database', async () => {
+    const { dataQuery, countQuery } = await runListQuery({ count: 1, conditions, turkic: true });
+
+    for (const text of texts) {
+      const expected = `${dotlessFold(text)} ILIKE (SELECT ${dotlessFold('?::text')})`;
+      expect(dataQuery.sql).toContain(expected);
+      expect(countQuery.sql).toContain(expected);
+    }
+  });
+
+  // A folded column cannot use the merchant's index, so only Turkish ones pay.
+  it('compares the bare text elsewhere, under the database collation', async () => {
+    const { dataQuery } = await runListQuery({ count: 1, conditions });
+
+    for (const text of texts) expect(dataQuery.sql).toContain(`${text} ILIKE ?`);
+    expect(dataQuery.sql).not.toContain('replace(');
+  });
+
+  it('asks for the database casing only when a query matches text', async () => {
+    const numeric = await runListQuery({
+      count: 1,
+      conditions: [{ column: 'year', operator: '=', value: 2024 }],
+    });
+    const text = await runListQuery({ count: 1, conditions });
+
+    expect(numeric.allQueries.map((query) => query.sql)).not.toContain(CASING_PROBE_SQL);
+    expect(text.allQueries.filter((query) => query.sql === CASING_PROBE_SQL)).toHaveLength(1);
+  });
+
+  it('reads text under the database collation before a regular expression', () => {
+    for (const sql of [safeNumericRangeExpression('price'), isoTextInstantExpression('price')]) {
+      expect(sql).toContain('btrim(price::text COLLATE "default"');
+      expect(sql).not.toMatch(/price::text(?! COLLATE)/);
+    }
   });
 });
 

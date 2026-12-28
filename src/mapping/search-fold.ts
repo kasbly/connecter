@@ -8,6 +8,28 @@
  * catalogue many times slower to search than plain `ILIKE`.
  */
 
+/**
+ * A merchant expression as text under the database's own collation. The cast
+ * alone keeps the column's collation, and a nondeterministic (case-insensitive)
+ * one rejects `ILIKE`, `replace()` and regular expressions with 0A000 (#45335).
+ */
+export function defaultCollationTextSql(expression: string): string {
+  return `${expression}::text COLLATE "default"`;
+}
+
+/** U+0131 dotless i; `I`, which makes its `replace()` a no-op, where unknown. */
+const DOTLESS_I_SQL =
+  "chr(CASE getdatabaseencoding() WHEN 'UTF8' THEN 305 WHEN 'LATIN5' THEN 253 WHEN 'WIN1254' THEN 253 ELSE 73 END)";
+
+/**
+ * Makes `I`, `ı` and `i` one letter. Turkish and Azeri locales lowercase `I` to
+ * `ı`, so there `'KIA' ILIKE 'kia'` is false (#45334). `ı` folds too, or a
+ * Turkish `KIRMIZI` would stop matching `kırmızı`. `İ` already lowercases to `i`.
+ */
+export function dotlessIFoldSql(expression: string): string {
+  return `replace(replace(${expression}, 'I', 'i'), ${DOTLESS_I_SQL}, 'i')`;
+}
+
 /** Encodings that can hold the Arabic letters; only UTF8 holds the rest. */
 const ARABIC_ENCODINGS = `getdatabaseencoding() IN ('UTF8', 'WIN1256', 'ISO_8859_6')`;
 const UTF8_ENCODING = `getdatabaseencoding() = 'UTF8'`;

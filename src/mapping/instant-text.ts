@@ -5,6 +5,7 @@
  * these values as ISO instants, so ordering and cutoff selection must compare
  * the instants they represent.
  */
+import { defaultCollationTextSql } from './search-fold.js';
 
 // Deliberately avoids `?` and backslashes: Knex treats question marks in raw
 // expressions as parameter placeholders even inside a PostgreSQL regex.
@@ -46,7 +47,7 @@ export function isTextColumnExpression(column: string): string {
  * CASE so a non-ISO placeholder never aborts the query.
  */
 export function isoTextInstantExpression(column: string): string {
-  const textValue = `btrim(${column}::text)`;
+  const textValue = `btrim(${defaultCollationTextSql(column)})`;
   return (
     `CASE WHEN ${isTextColumnExpression(column)} THEN ` +
     `CASE WHEN ${textValue} ~ '${ISO_WITH_OFFSET_PATTERN}' THEN ${textValue}::timestamptz ` +
