@@ -1,3 +1,4 @@
+import pg from 'pg';
 import { describe, it, expect } from 'vitest';
 import {
   getImageValueProblems,
@@ -1562,6 +1563,20 @@ describe('date and time values (#43659)', () => {
       features: ['2027-01-05'],
     });
     expect(result.updatedAt).toBe('2027-01-05T00:00:00.000Z');
+  });
+
+  it('publishes array columns as lists, a date[] as calendar days (#45124)', () => {
+    const parse = (value: string): unknown =>
+      pg.types.getTypeParser(1182 as Parameters<typeof pg.types.getTypeParser>[0], 'text')(value);
+    const result = map(
+      { available_from: parse('{2027-01-05,2027-01-12}'), starts: ['GPS', 'SUNROOF'] },
+      null,
+    );
+
+    expect(JSON.parse(JSON.stringify(result.attributes))).toMatchObject({
+      available_from: ['2027-01-05', '2027-01-12'],
+      starts: ['GPS', 'SUNROOF'],
+    });
   });
 
   it('publishes a flattened timestamp as an ISO instant and drops an invalid date', () => {

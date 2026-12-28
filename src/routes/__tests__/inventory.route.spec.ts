@@ -557,10 +557,10 @@ describe('inventory routes', () => {
       price: 9.99,
       updatedAt: `2026-01-1${i}T00:00:00Z`,
     }));
+    const rawRows = [...invalidRows, ...validRows];
     const query = vi.fn().mockImplementation((_table, _conditions, pagination) => {
-      if (pagination.page === 1) return Promise.resolve({ rows: invalidRows, total: 10 });
-      if (pagination.page === 2) return Promise.resolve({ rows: validRows, total: 10 });
-      return Promise.resolve({ rows: [], total: 10 });
+      const rows = rawRows.slice(pagination.rawOffset, pagination.rawOffset + pagination.pageSize);
+      return Promise.resolve({ rows, total: rawRows.length });
     });
     const mockAdapter = createMockDbAdapter({ query });
 
@@ -592,7 +592,7 @@ describe('inventory routes', () => {
       2,
       expect.anything(),
       expect.anything(),
-      expect.objectContaining({ page: 2, pageSize: 5 }),
+      expect.objectContaining({ rawOffset: 5, pageSize: 100 }),
       expect.anything(),
       undefined,
       expect.anything(),
@@ -600,6 +600,58 @@ describe('inventory routes', () => {
 
     await app.close();
   });
+
+  it.each([
+    { unpriced: 30, pageSize: 5 },
+    { unpriced: 5, pageSize: 1 },
+    { unpriced: 400, pageSize: 1 },
+  ])(
+    'GET /inventory skips $unpriced newest unpriced listings at pageSize $pageSize and pages on without repeats or gaps (#45125)',
+    async ({ unpriced, pageSize }) => {
+      // Scattered unpriced rows behind the newest run keep later page
+      // boundaries off multiples of pageSize and inside a refill batch.
+      const totalRawRows = unpriced + 130;
+      const rawRows = Array.from({ length: totalRawRows }, (_, i) => ({
+        id: String(totalRawRows - i),
+        name: 'Product',
+        price: i < unpriced || i % 7 === 0 ? null : 9.99,
+        updatedAt: '2026-01-01T00:00:00Z',
+      }));
+      const query = vi.fn().mockImplementation((_table, _conditions, pagination) => {
+        const rows = rawRows.slice(
+          pagination.rawOffset,
+          pagination.rawOffset + pagination.pageSize,
+        );
+        return Promise.resolve({ rows, total: totalRawRows });
+      });
+      const app = Fastify();
+      registerInventoryRoutes(app, {
+        dbAdapter: createMockDbAdapter({ query }),
+        resourceConfig: testConfig,
+      });
+      const sellableIds = rawRows.filter((row) => row.price !== null).map((row) => row.id);
+
+      const pages: string[][] = [];
+      let totalPages = 1;
+      for (let page = 1; page <= totalPages; page++) {
+        const response = await app.inject({
+          method: 'GET',
+          url: `/inventory?page=${page}&pageSize=${pageSize}`,
+        });
+        expect(response.statusCode).toBe(200);
+        const body = response.json() as {
+          items: { externalId: string }[];
+          totalPages: number;
+        };
+        pages.push(body.items.map((item) => item.externalId));
+        totalPages = body.totalPages;
+      }
+
+      expect(pages[0]).toEqual(sellableIds.slice(0, pageSize));
+      expect(pages.flat()).toEqual(sellableIds);
+      await app.close();
+    },
+  );
 
   it('GET /inventory does not repeat rows across pages when a mid-page row fails validation (#26344)', async () => {
     // Reproduces the exact failing sequence from the issue: pageSize 20, 100
@@ -871,14 +923,14 @@ describe('inventory routes', () => {
   });
 
   it('GET /inventory does not re-serve a short page when the backfill budget is exhausted (#27419)', async () => {
-    // 60 listings, newest 22 fail the wire contract. Customer search uses
-    // pageSize 5, so the backfill budget is 25 raw rows — enough to reach
+    // 440 listings, newest 402 fail the wire contract. Customer search uses
+    // pageSize 5, so the backfill budget is 405 raw rows — enough to reach
     // listings 38-36 but not to fill the page. That short non-exhausted
     // page must still cache a cursor; otherwise page 2 falls back to the
     // naive offset and re-serves 38-36.
-    const totalRawRows = 60;
+    const totalRawRows = 440;
     const pageSize = 5;
-    const invalidCount = 22;
+    const invalidCount = 402;
     const firstValidId = totalRawRows - invalidCount;
     const rawRows = Array.from({ length: totalRawRows }, (_, i) => {
       const id = totalRawRows - i;
@@ -1138,18 +1190,18 @@ describe('inventory routes', () => {
   });
 
   it('GET /inventory does not serve an empty page mid-result-set when a withheld run exceeds the backfill budget (#28743)', async () => {
-    // 50 listings, newest-first. Raw offsets 5-29 (25 rows, ids 45-21) fail
-    // the wire contract — a run bigger than the (MAX_BACKFILL_FETCHES + 1) *
-    // pageSize == 25 row budget at pageSize 5, so one page's backfill cannot
+    // 430 listings, newest-first. Raw offsets 5-409 (405 rows, ids 425-21) fail
+    // the wire contract — a run as big as the pageSize + MAX_BACKFILL_FETCHES *
+    // 100 == 405 row budget at pageSize 5, so one page's backfill cannot
     // reach a single valid row. Before the fix, that page cached no cursor,
     // so it came back empty even though 20 more sellable listings (ids 20-1)
     // sit past it, and the next page re-scanned the same withheld run from
     // the naive offset.
-    const totalRawRows = 50;
+    const totalRawRows = 430;
     const pageSize = 5;
     const rawRows = Array.from({ length: totalRawRows }, (_, i) => {
       const id = totalRawRows - i;
-      return i >= 5 && i <= 29
+      return i >= 5 && i <= 409
         ? { id: String(id), name: 'Bad Row', price: 'TBD', updatedAt: '2026-01-01T00:00:00Z' }
         : {
             id: String(id),
@@ -1198,7 +1250,7 @@ describe('inventory routes', () => {
     }
 
     expect(responses.map((r) => itemIds(r.payload))).toEqual([
-      ['50', '49', '48', '47', '46'],
+      ['430', '429', '428', '427', '426'],
       [],
       ['20', '19', '18', '17', '16'],
       ['15', '14', '13', '12', '11'],
@@ -1329,9 +1381,9 @@ describe('inventory routes', () => {
     // Every page the adapter can serve is a full, entirely-invalid page — the
     // loop must give up after a bounded number of extra fetches rather than
     // walking the whole table.
-    const query = vi.fn().mockImplementation(() =>
+    const query = vi.fn().mockImplementation((_table, _conditions, pagination) =>
       Promise.resolve({
-        rows: Array.from({ length: 5 }, (_, i) => ({
+        rows: Array.from({ length: pagination.pageSize }, (_, i) => ({
           id: `bad-${i}`,
           name: 'Bad Row',
           price: 'TBD',
@@ -1353,8 +1405,15 @@ describe('inventory routes', () => {
     expect(response.statusCode).toBe(200);
     const body = response.json() as { items: unknown[] };
     expect(body.items).toEqual([]);
-    // 1 initial fetch + MAX_BACKFILL_FETCHES (4) extra fetches, never more.
-    expect(query).toHaveBeenCalledTimes(5);
+    // 1 initial fetch + MAX_BACKFILL_FETCHES (4) extra fetches, never more,
+    // each resuming where the one before it stopped.
+    expect(query.mock.calls.map((call) => [call[2].rawOffset, call[2].pageSize])).toEqual([
+      [0, 5],
+      [5, 100],
+      [105, 100],
+      [205, 100],
+      [305, 100],
+    ]);
 
     await app.close();
   });
@@ -1366,9 +1425,9 @@ describe('inventory routes', () => {
     // fetch after it must ask the adapter to skip its bounded COUNT query —
     // otherwise the adapter runs (and discards) that count up to
     // MAX_BACKFILL_FETCHES extra times per request (#17420 residual).
-    const query = vi.fn().mockImplementation(() =>
+    const query = vi.fn().mockImplementation((_table, _conditions, pagination) =>
       Promise.resolve({
-        rows: Array.from({ length: 5 }, (_, i) => ({
+        rows: Array.from({ length: pagination.pageSize }, (_, i) => ({
           id: `bad-${i}`,
           name: 'Bad Row',
           price: 'TBD',

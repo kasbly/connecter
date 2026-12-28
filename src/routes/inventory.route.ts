@@ -10,6 +10,7 @@ import type {
 import {
   buildQuery,
   MAX_PAGE_OFFSET,
+  MAX_PAGE_SIZE,
   QueryValidationError,
   splitConditions,
   type RawQueryParams,
@@ -56,14 +57,15 @@ function mapValidatedInventoryItem(
 }
 
 /**
- * Bounded number of additional page fetches `GET /inventory` may issue when
- * wire-contract validation drops rows off the requested page.
+ * Bounded number of additional fetches `GET /inventory` may issue when
+ * wire-contract validation drops rows off the requested page (#25984).
  *
- * Combined with a page's own `pageSize`, this absorbs runs of invalid rows up
- * to `MAX_BACKFILL_FETCHES * pageSize` — comfortably past the up-to-19-in-a-row
- * case that could otherwise return zero items to a 5-per-page customer search
- * (#25984) — while still guaranteeing the fetch loop terminates instead of
- * scanning the whole table when a merchant's feed is mostly broken.
+ * Each one reads `MAX_PAGE_SIZE` rows whatever the requested `pageSize`, so a
+ * one-item request skips the same run of invalid rows
+ * (`MAX_BACKFILL_FETCHES * MAX_PAGE_SIZE`) as a large page. A budget sized by
+ * `pageSize` let a few dozen newly imported, unpriced listings empty a
+ * customer search (#45125). The bound still guarantees the loop terminates
+ * instead of scanning the whole table when a merchant's feed is mostly broken.
  */
 const MAX_BACKFILL_FETCHES = 4;
 
@@ -319,18 +321,19 @@ export function registerInventoryRoutes(app: FastifyInstance, deps: InventoryDep
 
       // A short page must mean the result set genuinely ran out, never that
       // the first N rows in sort order happened to fail wire-contract
-      // validation (#25984): keep pulling the next page's worth of rows,
-      // bounded, until either enough valid rows are collected or the result
-      // set is confirmed exhausted.
+      // validation (#25984): keep pulling batches, bounded, until either
+      // enough valid rows are collected or the result set is confirmed
+      // exhausted.
       for (
         let extraFetch = 0;
         validated.length < pagination.pageSize && !exhausted && extraFetch < MAX_BACKFILL_FETCHES;
         extraFetch++
       ) {
         const backfillPage: PaginationOptions = {
-          page: pagination.page + extraFetch + 1,
-          pageSize: pagination.pageSize,
-          rawOffset: startOffset + (extraFetch + 1) * pagination.pageSize,
+          page: pagination.page,
+          pageSize: MAX_PAGE_SIZE,
+          // Every earlier batch came back full, so this resumes right after it.
+          rawOffset: startOffset + rowsExamined,
           // `total`/`totalIsCapped` are already captured from the first fetch
           // above; every extra backfill fetch shares the same conditions and
           // baseFilter, so its count would be redundant (#27787).
@@ -344,7 +347,7 @@ export function registerInventoryRoutes(app: FastifyInstance, deps: InventoryDep
           rawLength: backfill.rows.length,
           validRawIndexes: backfillValidation.validRawIndexes,
         });
-        exhausted = backfill.rows.length < pagination.pageSize;
+        exhausted = backfill.rows.length < MAX_PAGE_SIZE;
       }
 
       const items = validated.slice(0, pagination.pageSize);

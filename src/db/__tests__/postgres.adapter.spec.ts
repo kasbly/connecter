@@ -169,7 +169,7 @@ describe('PostgresAdapter pool configuration', () => {
     expect(knexMock).toHaveBeenCalledWith(
       expect.objectContaining({ pool: expect.objectContaining({ min: 1, max: 2 }) }),
     );
-    expect(rawMock).toHaveBeenCalledTimes(1);
+    expect(rawMock).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -608,19 +608,20 @@ describe('PostgresAdapter read-only transactions (#44689)', () => {
     });
     await adapter.introspect();
 
-    expect(rawMock).toHaveBeenCalledTimes(7);
-    expect(transactionMock).toHaveBeenCalledTimes(7);
+    expect(rawMock).toHaveBeenCalledTimes(8);
+    expect(transactionMock).toHaveBeenCalledTimes(8);
     for (const [, config] of transactionMock.mock.calls) {
       expect(config).toEqual({ readOnly: true });
     }
     expect(localSettingMock.mock.calls).toEqual(
-      Array.from({ length: 7 }, () => ['SET LOCAL statement_timeout = 2500']),
+      Array.from({ length: 8 }, () => ['SET LOCAL statement_timeout = 2500']),
     );
   });
 
   it('retries an uncoercible relation id in a new transaction and keeps the error', async () => {
     const adapter = new PostgresAdapter(createDatabaseConfig());
     await adapter.connect();
+    transactionMock.mockClear();
     const uncoercible = Object.assign(new Error('invalid input syntax'), { code: '22P02' });
     const denied = Object.assign(new Error('permission denied'), { code: '42501' });
     rawMock.mockRejectedValueOnce(uncoercible).mockRejectedValueOnce(denied);
@@ -741,7 +742,7 @@ describe('PostgresAdapter pool configuration', () => {
         pool: expect.objectContaining({ min: 1, max: 2 }),
       }),
     );
-    expect(rawMock).toHaveBeenCalledTimes(1);
+    expect(rawMock).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -2814,5 +2815,44 @@ describe('PostgresAdapter Arabic spelling folding (#44693)', () => {
     const probeSql = String(rawMock.mock.calls[0]?.[0]);
     const probed = probeSql.slice(probeSql.indexOf('AND (') + 'AND ('.length, -1);
     expect(dataQuery.sql).toContain(probed);
+  });
+});
+
+describe('PostgresAdapter array columns (#45124)', () => {
+  const parse = (oid: number, value: string): unknown =>
+    pg.types.getTypeParser(oid as Parameters<typeof pg.types.getTypeParser>[0], 'text')(value);
+
+  it.each(['Asia/Riyadh', 'America/New_York', 'UTC'])(
+    'reads date[] and timestamp[] entries as UTC under TZ=%s',
+    (timeZone) => {
+      const previous = process.env.TZ;
+      process.env.TZ = timeZone;
+      try {
+        expect(JSON.stringify(parse(1182, '{2027-01-05,NULL,2027-01-12}'))).toBe(
+          '["2027-01-05",null,"2027-01-12"]',
+        );
+        expect(JSON.stringify(parse(1115, '{{"2027-01-05 18:00:00"}}'))).toBe(
+          '[["2027-01-05T18:00:00.000Z"]]',
+        );
+      } finally {
+        if (previous === undefined) delete process.env.TZ;
+        else process.env.TZ = previous;
+      }
+    },
+  );
+
+  it('reads enum and citext arrays as lists, including types created after start', async () => {
+    rawMock.mockReset().mockResolvedValue({ rows: [{ oid: 90_001 }] });
+    const adapter = new PostgresAdapter(createDatabaseConfig());
+    await adapter.connect();
+
+    expect(parse(90_001, '{GPS,"SUN ROOF","{A}",NULL}')).toEqual(['GPS', 'SUN ROOF', '{A}', null]);
+    expect(String(rawMock.mock.calls[0]?.[0])).toContain("typcategory IN ('E', 'S')");
+
+    rawMock.mockResolvedValue({ rows: [{ oid: 90_002 }] });
+    await expect(adapter.healthCheck()).resolves.toBe(true);
+
+    expect(parse(90_002, '{}')).toEqual([]);
+    rawMock.mockReset();
   });
 });

@@ -78,6 +78,34 @@ export function parseDateAsUtcMidnight(value: string): unknown {
 
 pg.types.setTypeParser(pg.types.builtins.DATE, parseDateAsUtcMidnight);
 
+/** A type id the driver's typings do not list, such as an array type's. */
+const typeId = (oid: number) => oid as Parameters<typeof pg.types.setTypeParser>[0];
+
+/** The driver's own `text[]` parser: an array literal as its strings. */
+const parseStringArray = pg.types.getTypeParser(typeId(1009), 'text') as (value: string) => unknown;
+
+/**
+ * Applies a scalar parser to every entry of an array. The driver's `date[]` and
+ * `timestamp[]` parsers read each entry in the process time zone (#45124).
+ */
+function parseArrayEntries(parseEntry: (value: string) => unknown) {
+  const parse = (entry: unknown): unknown => {
+    if (Array.isArray(entry)) return entry.map(parse);
+    return typeof entry === 'string' ? parseEntry(entry) : entry;
+  };
+  return (value: string): unknown => parse(parseStringArray(value));
+}
+
+pg.types.setTypeParser(typeId(1115), parseArrayEntries(parseZoneLessTimestampAsUtc)); // timestamp[]
+pg.types.setTypeParser(typeId(1182), parseArrayEntries(parseDateAsUtcMidnight)); // date[]
+
+/**
+ * The array types of enums, `citext` and domains over text. Their ids differ per
+ * database, so the driver has no parser and returns `"{GPS,SUNROOF}"` (#45124).
+ * Ids under 16384 are built in, and the driver reads those already.
+ */
+const STRING_ARRAY_TYPES_SQL = `SELECT typarray::int AS "oid" FROM pg_type WHERE typcategory IN ('E', 'S') AND typarray >= 16384`;
+
 /**
  * Matches a bare SQL identifier (`price`, `updatedAt`) or a single double-quoted
  * identifier (`"makeEn"`, `"Item Number"`, `"제목"`) — the only two column-expression
@@ -368,6 +396,14 @@ export class PostgresAdapter implements DatabaseAdapter {
     await Promise.all(
       Array.from({ length: this.config.pool.min }, () => this.read((trx) => trx.raw('SELECT 1'))),
     );
+    await this.registerStringArrayTypes();
+  }
+
+  private async registerStringArrayTypes(): Promise<void> {
+    const result = await this.read((trx) =>
+      trx.raw<{ rows: { oid: number }[] }>(STRING_ARRAY_TYPES_SQL),
+    );
+    for (const { oid } of result?.rows ?? []) pg.types.setTypeParser(typeId(oid), parseStringArray);
   }
 
   private trackConnection(conn: PooledConnection): void {
@@ -976,7 +1012,8 @@ export class PostgresAdapter implements DatabaseAdapter {
 
   async healthCheck(): Promise<boolean> {
     try {
-      await this.read((trx) => trx.raw('SELECT 1'));
+      // Also picks up a type that a migration created or recreated since start.
+      await this.registerStringArrayTypes();
       return true;
     } catch {
       return false;
