@@ -16,6 +16,11 @@ export interface QueryCondition {
    * filters keep the native comparison.
    */
   numericCompare?: boolean;
+  /**
+   * The column's `pg_typeof` name, filled in by the adapter for `updatedSince`
+   * so a non-text column is compared directly and can use its index.
+   */
+  columnType?: string;
 }
 
 export interface PaginationOptions {

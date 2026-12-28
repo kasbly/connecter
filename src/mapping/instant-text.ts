@@ -28,6 +28,11 @@ const HOURS_ONLY_OFFSET = /:[0-9]{2}([.][0-9]+)?[+-][0-9]{2}$/;
 /** Column types stored as characters; native date/time types keep their own order. */
 const TEXT_TYPES_SQL = "('text'::regtype, 'character varying'::regtype, 'bpchar'::regtype)";
 
+/** Whether a `pg_typeof` / introspected type name is one of those character types. */
+export function isTextTypeName(type: string): boolean {
+  return type === 'text' || type === 'character varying' || type === 'character';
+}
+
 /** SQL predicate: the column is a character type whose values are text, not instants. */
 export function isTextColumnExpression(column: string): string {
   return `pg_typeof(${column}) IN ${TEXT_TYPES_SQL}`;

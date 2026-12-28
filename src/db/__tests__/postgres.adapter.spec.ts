@@ -455,6 +455,29 @@ describe('PostgresAdapter distinct status probe', () => {
     expect(values).toEqual(['for_sale', 'under_offer']);
   });
 
+  it('reads the column type once, then samples a native column in its own order (#45123)', async () => {
+    const adapter = new PostgresAdapter(createDatabaseConfig());
+    await adapter.connect();
+    rawMock.mockClear();
+    rawMock.mockResolvedValueOnce({ rows: [{ type: 'timestamp with time zone' }] });
+    const query = {
+      table: 'cars',
+      column: 'availability',
+      limit: 50,
+      scanLimit: 5000,
+      orderBy: { column: 'updatedAt', direction: 'desc', isoTextInstant: true } as const,
+    };
+
+    await adapter.distinctValues(query);
+    await adapter.distinctValues(query);
+
+    expect(rawMock.mock.calls.map((call) => String(call[0]))).toEqual([
+      'SELECT pg_typeof((SELECT updatedAt FROM "public"."cars" LIMIT 0))::text AS "type"',
+      expect.stringContaining('ORDER BY updatedAt DESC NULLS LAST LIMIT ?'),
+      expect.stringContaining('ORDER BY updatedAt DESC NULLS LAST LIMIT ?'),
+    ]);
+  });
+
   it('orders the bounded scan by recency so a status that only landed on recently-changed rows is not hidden behind heap order (#25985)', async () => {
     // An unordered `LIMIT` is served in physical heap order, which is biased
     // toward old/never-updated rows: an `UPDATE` writes its new tuple version
@@ -1238,7 +1261,11 @@ interface CompiledQuery {
  * on the SQL the adapter actually compiles instead of on a hand-rolled builder
  * mock that could not tell an exact COUNT(*) from a bounded one.
  */
-function createRecordingKnex(options: { dataRows: Record<string, unknown>[]; count: number }) {
+function createRecordingKnex(options: {
+  dataRows: Record<string, unknown>[];
+  count: number;
+  columnType?: string;
+}) {
   const captured: CompiledQuery[] = [];
   const db = realKnex({ client: 'pg' });
   const client = db.client as unknown as {
@@ -1249,6 +1276,9 @@ function createRecordingKnex(options: { dataRows: Record<string, unknown>[]; cou
     run: async () => {
       const compiled = builder.toSQL();
       captured.push(compiled);
+      if (compiled.sql.startsWith('SELECT pg_typeof(')) {
+        return { rows: options.columnType ? [{ type: options.columnType }] : [] };
+      }
       const rows: Record<string, unknown>[] = compiled.sql.includes('count(*)')
         ? [{ count: String(options.count) }]
         : options.dataRows;
@@ -1279,10 +1309,12 @@ async function runListQuery(options: {
   sort?: SortOptions;
   skipCount?: boolean;
   selectColumns?: string[];
+  columnType?: string;
 }) {
   const { db, captured } = createRecordingKnex({
     dataRows: options.dataRows ?? [],
     count: options.count,
+    ...(options.columnType ? { columnType: options.columnType } : {}),
   });
   knexMock.mockReturnValueOnce(db as unknown as ReturnType<typeof knexMock>);
 
@@ -1305,7 +1337,9 @@ async function runListQuery(options: {
   );
 
   const countQuery = captured.find((query) => query.sql.includes('count(*)'));
-  const dataQuery = captured.find((query) => !query.sql.includes('count(*)'));
+  const dataQuery = captured.find(
+    (query) => !query.sql.includes('count(*)') && !query.sql.startsWith('SELECT pg_typeof('),
+  );
   if (!dataQuery) {
     throw new Error(`Expected a data query, got: ${JSON.stringify(captured)}`);
   }
@@ -1870,6 +1904,60 @@ describe('PostgresAdapter list count (#17420)', () => {
     expect(dataQuery.sql).toContain(isoTextInstantExpression('"updated_at"'));
     expect(dataQuery.bindings.slice(0, 4)).toEqual(Array(4).fill('2026-03-01T00:00:00.000Z'));
   });
+
+  it.each([
+    ['timestamp with time zone', undefined, '>= ?'],
+    ['date', undefined, `>= (?::timestamptz AT TIME ZONE 'UTC')`],
+    ['timestamp without time zone', undefined, `>= (?::timestamptz AT TIME ZONE 'UTC')`],
+    ['bigint', 's', '>= ?::bigint'],
+    ['numeric', 's', '>= ?::numeric'],
+  ] as const)(
+    'serves a %s last-updated column in the order of the printed index (#45123)',
+    async (columnType, updatedAtEpoch, comparison) => {
+      const { conditions, sort } = buildQuery(
+        { updatedSince: '2026-03-01T00:00:00.500Z' },
+        {
+          table: 'Car',
+          idColumn: '"id"',
+          updatedAtColumn: '"updated_at"',
+          ...(updatedAtEpoch ? { updatedAtEpoch } : {}),
+          fields: {},
+        },
+      );
+
+      const { dataQuery, countQuery, allQueries } = await runListQuery({
+        count: 1,
+        conditions,
+        sort,
+        columnType,
+      });
+
+      expect(dataQuery.sql).toContain(`order by "updated_at" DESC NULLS LAST, "id" DESC`);
+      expect(dataQuery.sql).toContain(`"updated_at" ${comparison}`);
+      expect(countQuery.sql).toContain(`"updated_at" ${comparison}`);
+      expect(dataQuery.sql).not.toContain('pg_typeof');
+      // Read once for both the sort and the cutoff.
+      expect(allQueries.filter((query) => query.sql.includes('pg_typeof'))).toHaveLength(1);
+      if (columnType === 'bigint') {
+        expect(dataQuery.bindings[0]).toBe(Date.parse('2026-03-01T00:00:01Z') / 1000);
+      }
+    },
+  );
+
+  it.each(['text', 'character varying', 'character'])(
+    'keeps the instant order and cutoff for a %s last-updated column (#45123)',
+    async (columnType) => {
+      const { conditions, sort } = buildQuery(
+        { updatedSince: '2026-03-01T00:00:00Z' },
+        { table: 'Car', idColumn: 'id', updatedAtColumn: '"updated_at"', fields: {} },
+      );
+
+      const { dataQuery } = await runListQuery({ count: 1, conditions, sort, columnType });
+
+      expect(dataQuery.sql).toContain(dateAwareUpdatedSince('"updated_at"'));
+      expect(dataQuery.sql).toContain(`order by ${isoTextInstantExpression('"updated_at"')} DESC`);
+    },
+  );
 
   it('escapes `?` in a DATE-aware updatedSince comparison (#38180)', async () => {
     const { dataQuery } = await runListQuery({

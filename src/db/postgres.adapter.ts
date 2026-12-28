@@ -20,7 +20,11 @@ import {
   STATUS_VALUE_BTRIM_CHARS_SQL,
   statusValueCaseFoldSql,
 } from '../mapping/field-mapper.js';
-import { isoTextInstantExpression, isTextColumnExpression } from '../mapping/instant-text.js';
+import {
+  isoTextInstantExpression,
+  isTextColumnExpression,
+  isTextTypeName,
+} from '../mapping/instant-text.js';
 import { throughRelationSource } from '../mapping/through-relation.js';
 import { arabicFoldFor } from '../mapping/search-fold.js';
 import { translatedTextSql } from '../mapping/translated-text.js';
@@ -316,6 +320,8 @@ export class PostgresAdapter implements DatabaseAdapter {
   private readonly config: DatabaseConfig;
   /** Pool connections by knex uid, so a timed-out query can find its connection. */
   private readonly pooledConnections = new Map<string, PooledConnection>();
+  /** See {@link PostgresAdapter.columnType}. */
+  private readonly columnTypes = new Map<string, string>();
 
   constructor(config: DatabaseConfig) {
     this.config = config;
@@ -484,12 +490,27 @@ export class PostgresAdapter implements DatabaseAdapter {
         ]);
         continue;
       }
+      // A column known not to be text is compared directly: the CASE forms below
+      // hide it from the planner, which then cannot use an index (#45123).
+      const nativeType =
+        condition.columnType !== undefined && !isTextTypeName(condition.columnType)
+          ? condition.columnType
+          : undefined;
       // ISO `updatedSince` against DATE used to drop the cutoff's time (#38180).
       // Promote DATE and zone-less timestamp to UTC so the comparison uses the
       // same instant field-mapper publishes (#40408). timestamptz keeps the
       // untyped bind. Integer-epoch stays on the numeric `>=` path below.
       if (condition.operator === '>=' && typeof condition.value === 'string') {
         const column = escapeRawFragmentPlaceholders(condition.column);
+        if (nativeType !== undefined) {
+          // The UTC promotion is applied to the bound, leaving the column bare.
+          const bound =
+            nativeType === 'date' || nativeType === 'timestamp without time zone'
+              ? `(?::timestamptz AT TIME ZONE 'UTC')`
+              : '?';
+          queryBuilder = queryBuilder.whereRaw(`${column} >= ${bound}`, [condition.value]);
+          continue;
+        }
         // A text column of ISO timestamps compares by instant (#39099); a value
         // that is not supported ISO text keeps the native comparison.
         queryBuilder = queryBuilder.whereRaw(
@@ -513,6 +534,16 @@ export class PostgresAdapter implements DatabaseAdapter {
       ) {
         const column = escapeRawFragmentPlaceholders(condition.column);
         const nativeBound = Number.isInteger(condition.value) ? '?' : '?::numeric';
+        if (nativeType !== undefined) {
+          // An integer column meets a fractional bound at the next whole number;
+          // comparing it as `numeric` would rule out its index.
+          const integral = ['smallint', 'integer', 'bigint'].includes(nativeType);
+          queryBuilder = queryBuilder.whereRaw(
+            `${column} >= ${integral ? '?::bigint' : nativeBound}`,
+            [integral ? Math.ceil(condition.value) : condition.value],
+          );
+          continue;
+        }
         queryBuilder = queryBuilder.whereRaw(
           `(CASE WHEN ${isTextColumnExpression(column)} THEN ${safeNumericRangeExpression(column)} >= ?::numeric ELSE ${column} >= ${nativeBound} END)`,
           [condition.value, condition.value],
@@ -566,6 +597,62 @@ export class PostgresAdapter implements DatabaseAdapter {
     return queryBuilder;
   }
 
+  /**
+   * The `pg_typeof` name of a column expression, read once per column without
+   * reading a row. `undefined` when the database reports none, which keeps the
+   * type-guarded SQL.
+   */
+  private async columnType(
+    table: string,
+    column: string,
+    schema?: string,
+  ): Promise<string | undefined> {
+    const source = qualifiedTable(schema, table);
+    const key = JSON.stringify([source, column]);
+    const cached = this.columnTypes.get(key);
+    if (cached !== undefined) return cached;
+    const sql = `SELECT pg_typeof((SELECT ${escapeRawFragmentPlaceholders(column)} FROM ${source} LIMIT 0))::text AS "type"`;
+    const result = await this.read((trx) => trx.raw<{ rows: { type: string }[] }>(sql));
+    const type = result?.rows?.[0]?.type;
+    if (type !== undefined) this.columnTypes.set(key, type);
+    return type;
+  }
+
+  /**
+   * Drops the text-only sort keys for a column that is not text. They are NULL
+   * on every row there, but the planner cannot know that and so skips the
+   * `(column DESC NULLS LAST, id DESC)` index and sorts the whole table (#45123).
+   */
+  private async nativeSort(
+    table: string,
+    sort: SortOptions,
+    schema?: string,
+  ): Promise<SortOptions> {
+    // An unsafe column is left for `buildOrderByClause` to refuse.
+    if (!(sort.isoTextInstant || sort.epochText) || !isSafeOrderByColumn(sort.column)) return sort;
+    const type = await this.columnType(table, sort.column, schema);
+    if (type === undefined || isTextTypeName(type)) return sort;
+    return { ...sort, isoTextInstant: false, epochText: false };
+  }
+
+  /** Attaches the column type to each `updatedSince` condition. */
+  private async typedConditions(
+    table: string,
+    conditions: QueryCondition[],
+    schema?: string,
+  ): Promise<QueryCondition[]> {
+    return Promise.all(
+      conditions.map(async (condition) => {
+        const isUpdatedSince =
+          condition.operator === '>=' &&
+          (typeof condition.value === 'string' || condition.numericCompare === true);
+        if (!isUpdatedSince) return condition;
+        const columnType = await this.columnType(table, condition.column, schema);
+        return columnType === undefined ? condition : { ...condition, columnType };
+      }),
+    );
+  }
+
   async query(
     table: string,
     conditions: QueryCondition[],
@@ -586,10 +673,11 @@ export class PostgresAdapter implements DatabaseAdapter {
       );
     }
 
-    dataQuery = this.applyBaseFilterAndConditions(dataQuery, db, conditions, baseFilter);
+    const typed = await this.typedConditions(table, conditions, schema);
+    dataQuery = this.applyBaseFilterAndConditions(dataQuery, db, typed, baseFilter);
 
     dataQuery = dataQuery
-      .orderByRaw(buildOrderByClause(sort))
+      .orderByRaw(buildOrderByClause(await this.nativeSort(table, sort, schema)))
       .limit(pagination.pageSize)
       .offset(offset);
     const readRows = (): Promise<Record<string, unknown>[]> =>
@@ -613,7 +701,7 @@ export class PostgresAdapter implements DatabaseAdapter {
     let countRows: Knex.QueryBuilder = db
       .from(db.raw(qualifiedTable(schema, table)))
       .select(db.raw('1'));
-    countRows = this.applyBaseFilterAndConditions(countRows, db, conditions, baseFilter);
+    countRows = this.applyBaseFilterAndConditions(countRows, db, typed, baseFilter);
     const countQuery = db.count('* as count').from(countRows.limit(countLimit).as('bounded_count'));
 
     // Run count and data queries in parallel, each on its own connection
@@ -871,7 +959,8 @@ export class PostgresAdapter implements DatabaseAdapter {
     const where = query.baseFilter
       ? ` WHERE (${escapeRawFragmentPlaceholders(query.baseFilter)})`
       : '';
-    const orderBy = query.orderBy ? ` ORDER BY ${buildOrderByClause(query.orderBy)}` : '';
+    const sort = query.orderBy && (await this.nativeSort(query.table, query.orderBy, query.schema));
+    const orderBy = sort ? ` ORDER BY ${buildOrderByClause(sort)}` : '';
     const sampled =
       `SELECT ${escapeRawFragmentPlaceholders(query.column)} AS "value" ` +
       `FROM ${qualifiedTable(query.schema, query.table)}${where}${orderBy} LIMIT ?`;

@@ -110,6 +110,7 @@ import {
   qualifiedTable,
 } from '../db/postgres.adapter.js';
 import { getDefaultSort } from '../mapping/query-builder.js';
+import { isTextTypeName } from '../mapping/instant-text.js';
 import { getUpdatedAtEpochPrompt, sampleUpdatedAtValue } from './updated-at-epoch.js';
 import { collectTranslationSettings, markTranslatedColumns } from './translated-columns.js';
 
@@ -1126,7 +1127,16 @@ function printInventorySortIndexHint(
   table: string,
   idColumn: string,
   updatedAtColumn: string | undefined,
+  updatedAtType: string,
 ): void {
+  if (isTextTypeName(updatedAtType)) {
+    console.log(
+      `   No index can serve the order of GET /inventory while "${updatedAtColumn}" is a text column: ` +
+        'every inventory page sorts the whole table. Expose a real timestamp through a view to avoid this.',
+    );
+    console.log('');
+    return;
+  }
   // GET /inventory and its /health sample sort `<sortColumn> DESC NULLS LAST, <idColumn> DESC`.
   // Only this composite index can serve that order; the read-only connector cannot create it,
   // so print the statement for the operator to run by hand.
@@ -2662,7 +2672,13 @@ export async function runWizard(): Promise<void> {
     );
     // The contextual error preserves its transient database code, so show the sort-index remedy before exit.
     if (isTransientProbeError(error)) {
-      printInventorySortIndexHint(selectedSchema, selectedTableName, idColumn, updatedAtColumn);
+      printInventorySortIndexHint(
+        selectedSchema,
+        selectedTableName,
+        idColumn,
+        updatedAtColumn,
+        updatedAtType,
+      );
     }
     await db.destroy();
     throw error;
@@ -2865,7 +2881,13 @@ export async function runWizard(): Promise<void> {
         'works — see Step 3a above) or set a listing URL template on this source in Kasbly.',
     );
   }
-  printInventorySortIndexHint(selectedSchema, selectedTableName, idColumn, updatedAtColumn);
+  printInventorySortIndexHint(
+    selectedSchema,
+    selectedTableName,
+    idColumn,
+    updatedAtColumn,
+    updatedAtType,
+  );
 
   await db.destroy();
 }

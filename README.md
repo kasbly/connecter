@@ -324,6 +324,11 @@ wizard; for the example config above it would be:
 CREATE INDEX CONCURRENTLY kasbly_connector_sort_idx ON "public"."Car" ("updatedAt" DESC NULLS LAST, "id" DESC);
 ```
 
+The index serves a timestamp, date or numeric last-updated column. A `text` or
+`varchar` one is ordered by the instant or number its characters spell, which no
+index can serve, so every page sorts the whole table; expose a real timestamp
+through a view to avoid that.
+
 The connector runs with `default_transaction_read_only = ON`, so it can never
 create this index itself — run it against your database by hand.
 

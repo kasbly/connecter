@@ -7140,6 +7140,7 @@ describe('runWizard', () => {
       'text',
       true,
     );
+    const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     try {
       process.chdir(directory);
       await runWizard();
@@ -7178,7 +7179,11 @@ describe('runWizard', () => {
         'SELECT "updated_at" AS "value" FROM "merchant_data"."available_products" ' +
           'WHERE "updated_at" IS NOT NULL LIMIT 1',
       );
+      // No index serves a text column's instant order, so none is advised (#45123).
+      expect(consoleLog).toHaveBeenCalledWith(expect.stringContaining('No index can serve'));
+      expect(consoleLog).not.toHaveBeenCalledWith(expect.stringContaining('CREATE INDEX'));
     } finally {
+      consoleLog.mockRestore();
       process.chdir(previousDirectory);
       rmSync(directory, { recursive: true, force: true });
     }
