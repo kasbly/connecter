@@ -8,6 +8,7 @@ import type {
   IntrospectedTable,
   SetupDatabase,
 } from './introspect.js';
+import { splitColumnLanguage, suggestFieldMappings } from './suggest.js';
 
 const TRANSLATION_SAMPLE_LIMIT = 200;
 
@@ -105,6 +106,50 @@ export async function markTranslatedColumns(options: {
   }
 }
 
+function askPublishLanguage(
+  message: string,
+  choices: string[],
+  preferred: (string | undefined)[],
+): Promise<string> {
+  return select<string>({
+    message,
+    choices: choices.map((code) => ({ name: code, value: code })),
+    default: preferred.find((code) => code && choices.includes(code)) ?? choices[0],
+  });
+}
+
+const LOCALIZED_FIELDS = ['title', 'category', 'description'] as const;
+
+/**
+ * Asks which language to publish when a title, category or description comes in
+ * one column per language (`name_ar`, `name_en`). Undefined when the columns or
+ * the saved mappings leave nothing to choose.
+ */
+export async function askColumnLanguage(
+  columns: IntrospectedColumn[],
+  saved: Pick<InventoryResourceConfig, 'fields' | 'publishLanguage'> | undefined,
+): Promise<string | undefined> {
+  const [arabic, english] = ['ar', 'en'].map((language) => suggestFieldMappings(columns, language));
+  const names = LOCALIZED_FIELDS.filter((field) => saved?.fields[field] === undefined).flatMap(
+    (field) => {
+      const [ar, en] = [arabic!, english!].map(
+        (suggestions) => suggestions.find((s) => s.suggestedMapping === field)?.columnName,
+      );
+      return ar && en && ar !== en ? [ar, en] : [];
+    },
+  );
+  if (names.length === 0) return undefined;
+  const savedLanguages = LOCALIZED_FIELDS.map(
+    (field) => splitColumnLanguage(resolvedColumnName(saved?.fields[field] ?? '')).language,
+  );
+  return askPublishLanguage(
+    `Which language should be published from the language columns (${names.join(', ')})? ` +
+      'Search covers both.',
+    ['ar', 'en'],
+    [...savedLanguages, saved?.publishLanguage, 'ar'],
+  );
+}
+
 type PublishedColumns = Pick<
   InventoryResourceConfig,
   'fields' | 'attributes' | 'searchableColumns' | 'filterableColumns'
@@ -120,8 +165,10 @@ export async function collectTranslationSettings(options: {
   mapping: PublishedColumns;
   relations: Record<string, RelationConfig>;
   savedLanguage: string | undefined;
+  /** Already chosen for one-column-per-language fields, so not asked again. */
+  columnLanguage?: string;
 }): Promise<Pick<InventoryResourceConfig, 'translatedColumns' | 'publishLanguage'>> {
-  const { mainTable, tables, mapping, relations, savedLanguage } = options;
+  const { mainTable, tables, mapping, relations, savedLanguage, columnLanguage } = options;
   const { images: _images, ...fields } = mapping.fields;
   const published = [
     ...Object.values(fields),
@@ -152,14 +199,15 @@ export async function collectTranslationSettings(options: {
   if (savedLanguage) languages.add(savedLanguage);
   const choices = [...languages].filter((code) => LANGUAGE_CODE_PATTERN.test(code)).sort();
   if (choices.length === 0) choices.push('ar', 'en');
-  const publishLanguage = await select<string>({
-    message:
-      `Which language should be published from the translated columns (${names.join(', ')})? ` +
-      'An empty value falls back to another language; search matches every language.',
-    choices: choices.map((code) => ({ name: code, value: code })),
-    default:
-      [savedLanguage, 'ar', 'en'].find((code) => code && choices.includes(code)) ?? choices[0],
-  });
+  const publishLanguage =
+    columnLanguage && choices.includes(columnLanguage)
+      ? columnLanguage
+      : await askPublishLanguage(
+          `Which language should be published from the translated columns (${names.join(', ')})? ` +
+            'An empty value falls back to another language; search matches every language.',
+          choices,
+          [savedLanguage, 'ar', 'en'],
+        );
   return {
     publishLanguage,
     ...(translated.length > 0

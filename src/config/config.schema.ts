@@ -98,11 +98,6 @@ export function isUrlBase(value: string): boolean {
   }
 }
 
-/** A URL base with no path. */
-export function isSiteOrigin(value: string): boolean {
-  return isUrlBase(value) && new URL(value).pathname === '/';
-}
-
 const postgresIdentifierSchema = z
   .string()
   .refine(isPostgresIdentifier, 'must be a nonempty PostgreSQL identifier without a NUL byte');
@@ -154,8 +149,8 @@ const inventoryResourceObjectSchema = z.object({
     .string()
     .trim()
     .refine(
-      isSiteOrigin,
-      'listingUrlOrigin must be an absolute http(s) origin, such as https://shop.example.com',
+      isUrlBase,
+      'listingUrlOrigin must be an absolute http(s) address without a query or fragment, such as https://shop.example.com/products/',
     )
     .optional(),
   fields: z
@@ -202,6 +197,7 @@ const inventoryResourceObjectSchema = z.object({
         });
       }
     }),
+  unmappedStatusValues: z.array(z.string()).optional(),
   // New source-system values must never become sellable without an explicit
   // mapping. DRAFT is the conservative default for existing configurations.
   unknownStatusPolicy: z.enum(['DRAFT', 'RESERVED', 'SOLD', 'EXPIRED']).default('DRAFT'),

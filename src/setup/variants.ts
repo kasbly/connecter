@@ -6,8 +6,8 @@ import {
   suggestFieldMappings,
   suggestInStockFilter,
   suggestPriceFallback,
-  suggestPublishedColumn,
-  suggestSoftDeleteColumn,
+  suggestPublishedColumns,
+  suggestSoftDeleteColumns,
   suggestUpdatedAtColumn,
 } from './suggest.js';
 
@@ -218,14 +218,13 @@ export function buildVariantViewSql(options: {
     ...optionNames.map(fromVariants),
   ];
 
-  const softDelete = suggestSoftDeleteColumn(child.columns);
-  const published = suggestPublishedColumn(child.columns);
+  const offSale = [
+    ...suggestSoftDeleteColumns(child.columns),
+    ...suggestPublishedColumns(child.columns),
+  ];
   const where = [
     `${regular ? `(${price})` : price} IS NOT NULL`,
-    ...(softDelete ? [`${quote(softDelete)} IS NULL`] : []),
-    ...(published
-      ? [published.expression.replace(published.column, () => quote(published.column))]
-      : []),
+    ...offSale.map(({ column, expression }) => expression.replace(column, () => quote(column))),
   ];
 
   return [

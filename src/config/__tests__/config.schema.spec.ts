@@ -113,7 +113,18 @@ describe('connectorConfigSchema inventory fields', () => {
     ]) {
       expect(() => parseWith({ imageUrlPrefix: rejected })).toThrow();
     }
-    expect(() => parseWith({ listingUrlOrigin: 'https://shop.example.com/store' })).toThrow();
+    expect(
+      parseWith({ listingUrlOrigin: ' https://shop.example.com/products/ ' }).listingUrlOrigin,
+    ).toBe('https://shop.example.com/products/');
+    for (const rejected of [
+      'shop.example.com/products/',
+      'ftp://shop.example.com/products/',
+      'https://user@shop.example.com/products/',
+      'https://shop.example.com/products/?id=1',
+      'https://shop.example.com/products/#a',
+    ]) {
+      expect(() => parseWith({ listingUrlOrigin: rejected })).toThrow();
+    }
   });
 
   it('defaults schemas to public and keeps schemas separate from table names', () => {

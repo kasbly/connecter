@@ -11,6 +11,7 @@ import {
   mapRowToInventoryItem,
   normalizeImageUrls,
   normalizeListingUrl,
+  getSampleListingUrl,
   getUnservableListingUrlValues,
   normalizeStatusValue,
   resolveColumnValue,
@@ -824,6 +825,40 @@ describe('mapRowToInventoryItem', () => {
       url: 'https://cdn.example.com/p/1',
     });
   });
+
+  it.each(['https://shop.example.com/products', 'https://shop.example.com/products/'])(
+    'appends a bare slug to the link folder %s (#45531)',
+    (listingUrlOrigin) => {
+      expect(normalizeListingUrl('blue-shirt', listingUrlOrigin)).toBe(
+        'https://shop.example.com/products/blue-shirt',
+      );
+      expect(normalizeListingUrl('/p/1', listingUrlOrigin)).toBe('https://shop.example.com/p/1');
+      expect(normalizeListingUrl('https://catalog.example/p/1', listingUrlOrigin)).toBe(
+        'https://catalog.example/p/1',
+      );
+      expect(normalizeListingUrl('//evil.host/x', listingUrlOrigin)).toBeUndefined();
+      for (const hostile of ['/\\evil.host/x', '\\\\evil.host/x', '../../x', '@evil.host/x']) {
+        const url = normalizeListingUrl(hostile, listingUrlOrigin)!;
+        expect(new URL(url).origin).toBe('https://shop.example.com');
+      }
+
+      const resource = { ...baseConfig, attributes: { url: 'slug' }, listingUrlOrigin };
+      const row = { id: '1', title: 'Test', price: 100, slug: 'blue-shirt' };
+      expect(mapRowToInventoryItem(row, resource, new Map()).attributes).toEqual({
+        url: 'https://shop.example.com/products/blue-shirt',
+      });
+      expect(getSampleListingUrl(row, resource)).toEqual({
+        url: 'https://shop.example.com/products/blue-shirt',
+        joined: true,
+      });
+      // A handle that was not chosen as the listing page stays a plain value.
+      const handleOnly = { ...resource, attributes: { handle: 'slug' } };
+      expect(mapRowToInventoryItem(row, handleOnly, new Map()).attributes).toEqual({
+        handle: 'blue-shirt',
+      });
+      expect(getSampleListingUrl(row, handleOnly)).toBeUndefined();
+    },
+  );
 
   it('serves valid URLs when the mapped images column mixes URLs with numeric ids (#28747)', () => {
     const config = {

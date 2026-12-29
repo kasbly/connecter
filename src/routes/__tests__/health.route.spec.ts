@@ -1238,6 +1238,28 @@ describe('health route', () => {
     });
   });
 
+  it('returns a sample product link, preferring one joined to the link address (#45531)', async () => {
+    const dbAdapter = createHealthAdapter(true);
+    vi.mocked(dbAdapter.query).mockResolvedValueOnce({
+      rows: [
+        { id: '1', title: 'Test', price: 100, slug: 'https://other.example/a' },
+        { id: '2', title: 'Test', price: 100, slug: 'blue-shirt' },
+      ],
+      total: 2,
+    });
+
+    await expect(
+      probeInventoryResource(dbAdapter, {
+        ...inventoryResource,
+        attributes: { url: 'slug' },
+        listingUrlOrigin: 'https://shop.example.com/products/',
+      }),
+    ).resolves.toMatchObject({
+      sampleListingUrl: 'https://shop.example.com/products/blue-shirt',
+      unservableListingUrlIds: [],
+    });
+  });
+
   it('reports relative listing URLs without an origin and clears the advisory once configured', async () => {
     const dbAdapter = createHealthAdapter(true);
     vi.mocked(dbAdapter.query).mockResolvedValueOnce({

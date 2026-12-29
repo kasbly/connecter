@@ -37,13 +37,15 @@ import {
   suggestFieldMappings,
   suggestIdColumn,
   suggestUpdatedAtColumn,
-  suggestPublishedColumn,
+  suggestPublishedColumns,
   suggestInStockFilter,
-  suggestSoftDeleteColumn,
+  suggestStockTables,
+  suggestSoftDeleteColumns,
   suggestRelations,
   suggestLookups,
   suggestJoins,
   suggestSearchableColumns,
+  splitColumnLanguage,
   suggestFilterableColumns,
   suggestImageTypeColumn,
   suggestJoinColumn,
@@ -68,6 +70,7 @@ import {
   assignAttributeKeys,
   isListingUrlColumn,
   type FilterableColumnSuggestion,
+  type RowFilterSuggestion,
   type RelationSuggestion,
 } from './suggest.js';
 import {
@@ -84,9 +87,14 @@ import {
   suggestStatusLookup,
 } from './lookups.js';
 import { collectJoins, throughColumnsExist } from './joins.js';
-import { collectPublicUrls, formatPhotoAddressPreview } from './public-urls.js';
+import {
+  collectPublicUrls,
+  formatListingLinkPreview,
+  formatPhotoAddressPreview,
+} from './public-urls.js';
 import { collectPriceSettings, type PriceSettings } from './price-settings.js';
 import { adviseVariantLayout } from './variants.js';
+import { askStockTableFilter } from './stock-table.js';
 import {
   normalizeStatusValue,
   toStatusValueToken,
@@ -112,7 +120,11 @@ import {
 import { getDefaultSort } from '../mapping/query-builder.js';
 import { isTextTypeName } from '../mapping/instant-text.js';
 import { getUpdatedAtEpochPrompt, sampleUpdatedAtValue } from './updated-at-epoch.js';
-import { collectTranslationSettings, markTranslatedColumns } from './translated-columns.js';
+import {
+  askColumnLanguage,
+  collectTranslationSettings,
+  markTranslatedColumns,
+} from './translated-columns.js';
 
 interface DatabaseTlsSettings {
   enabled: boolean;
@@ -227,9 +239,9 @@ export const STATUS_VALUE_PROMPT_LIMIT = 25;
 export const STATUS_VALUE_SCAN_LIMIT = 5_000;
 
 /**
- * Default answer for a status-value prompt: the Kasbly status the value is already
- * mapped to, else the status its lookup `name`, its yes/no `column` name or its
- * own spelling says, else "leave unmapped". Never falls through to the first
+ * Default answer for a status-value prompt: the saved answer, else the status its
+ * lookup `name`, its yes/no `column` name or its own spelling says, else "leave
+ * unmapped". Never falls through to the first
  * choice (ACTIVE), which would silently make sold/reserved rows sellable on Enter.
  */
 export function getStatusValueDefault(
@@ -237,16 +249,19 @@ export function getStatusValueDefault(
   existingStatusValues?: StatusValuesConfig,
   name?: string,
   column?: string,
+  savedUnmapped?: readonly string[],
 ): InventoryStatus | typeof UNMAPPED_FIELD_VALUE {
+  const key = normalizeStatusValue(value);
+  const isSame = (saved: string) => normalizeStatusValue(saved) === key;
   for (const status of INVENTORY_STATUSES) {
-    if (existingStatusValues?.[status]?.includes(value)) return status;
+    if (existingStatusValues?.[status]?.some(isSame)) return status;
   }
+  if (savedUnmapped?.some(isSame)) return UNMAPPED_FIELD_VALUE;
   const fromLookup = name === undefined ? undefined : statusFromName(name);
   if (fromLookup) return fromLookup;
   const fromFlag = column === undefined ? undefined : statusFromFlag(column, value);
   if (fromFlag) return fromFlag;
-  const byName = INVENTORY_STATUSES.find((status) => status.toLowerCase() === value.toLowerCase());
-  return byName ?? UNMAPPED_FIELD_VALUE;
+  return statusFromName(value) ?? UNMAPPED_FIELD_VALUE;
 }
 
 /**
@@ -285,7 +300,8 @@ async function collectStatusValues(
   updatedAtColumn: string | null | undefined,
   existingStatusValues?: StatusValuesConfig,
   names?: ReadonlyMap<string, string>,
-): Promise<StatusValuesConfig> {
+  savedUnmapped: readonly string[] = [],
+): Promise<{ statusValues: StatusValuesConfig; unmappedStatusValues: string[] }> {
   // Without an explicit ORDER BY, Postgres serves the bounded scan below in
   // physical heap order, which skews toward old/never-updated rows and can miss
   // a status value that only shows up on rows changed after the scan cap on a
@@ -323,6 +339,8 @@ async function collectStatusValues(
     );
   }
   const statusValues: StatusValuesConfig = {};
+  // Remembered so a rerun does not suggest a status the merchant turned down.
+  const leftUnmapped = savedUnmapped.filter((value) => !presentedValues.includes(value));
   // The connector compares source values trimmed and case-insensitively, so `R` and
   // `r` are one code. Remember each answered spelling to catch a second spelling that
   // is sent to a different status before the mapping is saved.
@@ -351,9 +369,12 @@ async function collectStatusValues(
       /^(true|false)$/i.test(value) && !name
         ? `${column} = ${value}: which Kasbly status is that?`
         : `Which Kasbly status matches ${label(value)}${name ? ` (${name})` : ''}?`,
-      getStatusValueDefault(value, existingStatusValues, name, column),
+      getStatusValueDefault(value, existingStatusValues, name, column, savedUnmapped),
     );
-    if (status === UNMAPPED_FIELD_VALUE) continue;
+    if (status === UNMAPPED_FIELD_VALUE) {
+      leftUnmapped.push(value);
+      continue;
+    }
 
     const key = normalizeStatusValue(value);
     const earlier = answered.get(key);
@@ -397,7 +418,12 @@ async function collectStatusValues(
     answered.set(key, { value: earlier?.value ?? value, status });
   }
 
-  return mergeUnpromptedStatusValues(statusValues, presentedValues, existingStatusValues);
+  const merged = mergeUnpromptedStatusValues(statusValues, presentedValues, existingStatusValues);
+  const mapped = new Set(Object.values(merged).flat().map(normalizeStatusValue));
+  return {
+    statusValues: merged,
+    unmappedStatusValues: leftUnmapped.filter((value) => !mapped.has(normalizeStatusValue(value))),
+  };
 }
 
 /**
@@ -1378,17 +1404,21 @@ export async function runWizard(): Promise<void> {
 
   // Step 3: Field Mapping
   console.log('\nStep 3: Field Mapping');
-  const suggestions = suggestFieldMappings(selectedTable.columns);
-  const suggestedAttributes = new Map(
-    suggestions
-      .filter((suggestion) => suggestion.mappingType === 'attribute')
-      .map((suggestion) => [suggestion.columnName, suggestion.suggestedMapping]),
-  );
   const existingInventory = existingConfig?.resources.inventory;
   const sameTable =
     existingInventory !== undefined &&
     existingInventory.table === selectedTableName &&
     (existingInventory.schema ?? selectedSchema) === selectedSchema;
+  const columnLanguage = await askColumnLanguage(
+    selectedTable.columns,
+    sameTable ? existingInventory : undefined,
+  );
+  const suggestions = suggestFieldMappings(selectedTable.columns, columnLanguage);
+  const suggestedAttributes = new Map(
+    suggestions
+      .filter((suggestion) => suggestion.mappingType === 'attribute')
+      .map((suggestion) => [suggestion.columnName, suggestion.suggestedMapping]),
+  );
   const suggestedId =
     getExistingMappingSelection(
       existingInventory?.idColumn,
@@ -1504,6 +1534,7 @@ export async function runWizard(): Promise<void> {
 
   const fieldMappings: Partial<Record<FieldMappingTarget, string>> = {};
   let statusValues: StatusValuesConfig | undefined;
+  let unmappedStatusValues: string[] = [];
   let unknownStatusPolicy: UnknownStatusPolicy | undefined;
   let priceSettings: PriceSettings = {};
   // A lookup's key column is published through the lookup, not as an id value.
@@ -1613,10 +1644,11 @@ export async function runWizard(): Promise<void> {
         updatedAtColumn,
         sameStatusColumn ? existingInventory.statusValues : undefined,
         lookup && (await readStatusNames(db, selectedSchema, lookup, quoteIfNeeded)),
+        sameStatusColumn ? existingInventory.unmappedStatusValues : undefined,
       );
       // A present empty block records the choice to leave every value unmapped.
       // Omitting it restores the English defaults when the config is loaded.
-      statusValues = collected;
+      ({ statusValues, unmappedStatusValues } = collected);
       unknownStatusPolicy = await select<UnknownStatusPolicy>({
         message: 'How should newly observed source statuses be exposed until you map them?',
         choices: ['DRAFT', 'RESERVED', 'SOLD', 'EXPIRED'].map((status) => ({
@@ -1765,17 +1797,12 @@ export async function runWizard(): Promise<void> {
     )
     .filter((column) => !column.isPrimaryKey || suggestedSearchNames.has(column.name))
     .map((c) => c.name);
-  const mappedTitleColumn = selectedTable.columns.find(
-    (column) =>
-      (isTextColumn(column) || column.translationLanguages) &&
-      quoteIfNeeded(column.name) === fieldMappings.title,
-  )?.name;
-
-  const mappedCategoryColumn = selectedTable.columns.find(
-    (column) =>
-      (isTextColumn(column) || column.translationLanguages) &&
-      quoteIfNeeded(column.name) === fieldMappings.category,
-  )?.name;
+  // Every language of a mapped text column (`name_ar` beside `name_en`).
+  const mappedStems = new Set(
+    [fieldMappings.title, fieldMappings.category, fieldMappings.description]
+      .flatMap((mapping) => (mapping ? [unquoteIdentifier(mapping)] : []))
+      .map((column) => splitColumnLanguage(column).stem),
+  );
 
   let searchableColumns: string[] = [];
   if (searchColumnChoices.length > 0) {
@@ -1789,8 +1816,7 @@ export async function runWizard(): Promise<void> {
           quoteIfNeeded(name),
           sameTable ? existingInventory.searchableColumns : undefined,
           suggestedSearchNames.has(name) ||
-            name === mappedTitleColumn ||
-            name === mappedCategoryColumn ||
+            mappedStems.has(splitColumnLanguage(name).stem) ||
             additionalAttributes.includes(name),
         ),
       })),
@@ -1859,9 +1885,7 @@ export async function runWizard(): Promise<void> {
 
   // Step 4: Filters
   console.log('\nStep 4: Filters');
-  const publishedFilter = suggestPublishedColumn(selectedTable.columns);
   const inStockFilter = suggestInStockFilter(selectedTable.columns);
-  const softDeleteColumn = suggestSoftDeleteColumn(selectedTable.columns);
 
   const baseFilterParts: string[] = [];
   const existingBaseFilter = existingConfig?.resources.inventory.baseFilter?.trim() || undefined;
@@ -1874,20 +1898,19 @@ export async function runWizard(): Promise<void> {
   // Clauses the wizard asks about below; every other clause is the merchant's own.
   const detectedClauseKeys = new Set<string>();
 
-  if (publishedFilter) {
-    const publishedFilterExpression = publishedFilter.expression.replace(
-      publishedFilter.column,
-      quoteIfNeeded(publishedFilter.column),
-    );
-    detectedClauseKeys.add(normalizeFilterClause(publishedFilterExpression));
-    const usePublished = await confirm({
-      message: `Only expose published items? (detected column: ${publishedFilter.column})`,
-      default: !sameTable || existingHasClause(publishedFilterExpression),
-    });
-    if (usePublished) {
-      baseFilterParts.push(publishedFilterExpression);
+  const askRowFilters = async (suggested: RowFilterSuggestion[]) => {
+    for (const { column, expression, question } of suggested) {
+      const clause = expression.replace(column, quoteIfNeeded(column));
+      detectedClauseKeys.add(normalizeFilterClause(clause));
+      const accepted = await confirm({
+        message: question,
+        default: !sameTable || existingHasClause(clause),
+      });
+      if (accepted) baseFilterParts.push(clause);
     }
-  }
+  };
+
+  await askRowFilters(suggestPublishedColumns(selectedTable.columns));
 
   if (inStockFilter) {
     const stockFilterExpression = inStockFilter.expression.replace(
@@ -1910,20 +1933,22 @@ export async function runWizard(): Promise<void> {
     }
   }
 
-  if (softDeleteColumn) {
-    detectedClauseKeys.add(normalizeFilterClause(`${quoteIfNeeded(softDeleteColumn)} IS NULL`));
-    const excludeDeleted = await confirm({
-      message: `Exclude soft-deleted items? (detected column: ${softDeleteColumn})`,
-      default: !sameTable || existingHasClause(`${quoteIfNeeded(softDeleteColumn)} IS NULL`),
-    });
-    if (excludeDeleted) {
-      baseFilterParts.push(`${quoteIfNeeded(softDeleteColumn)} IS NULL`);
-    }
-  }
+  const stockTableFilter = await askStockTableFilter({
+    stockTables: suggestStockTables(selectedTableName, result.tables, result.foreignKeys),
+    schema: selectedSchema,
+    mainTable: selectedTableName,
+    existingBaseFilter: sameTable ? existingBaseFilter : undefined,
+    existingHasClause: (clause) => sameTable && existingHasClause(clause),
+    quote: quoteIfNeeded,
+  });
+  stockTableFilter.clauseKeys.forEach((key) => detectedClauseKeys.add(key));
+  if (stockTableFilter.clause) baseFilterParts.push(stockTableFilter.clause);
+
+  await askRowFilters(suggestSoftDeleteColumns(selectedTable.columns));
 
   // Carry the merchant's own clauses forward (#35253). The wizard has no
   // question for a rule like `"store_id" = 42`, so rebuilding the filter from
-  // the three detected clauses alone would silently expose the rows it hid.
+  // the detected clauses alone would silently expose the rows it hid.
   // They only apply to the same table: another table's clauses name columns
   // this one may not have.
   if (existingBaseFilter !== undefined && sameTable) {
@@ -2530,6 +2555,7 @@ export async function runWizard(): Promise<void> {
     },
     relations,
     savedLanguage: existingInventory?.publishLanguage,
+    columnLanguage,
   });
 
   const config = {
@@ -2592,6 +2618,7 @@ export async function runWizard(): Promise<void> {
         fields,
         ...priceSettings,
         ...(statusValues ? { statusValues } : {}),
+        ...(unmappedStatusValues.length > 0 ? { unmappedStatusValues } : {}),
         ...(unknownStatusPolicy ? { unknownStatusPolicy } : {}),
         ...(Object.keys(attributes).length > 0 ? { attributes } : {}),
         ...(searchColumnChoices.length > 0 ||
@@ -2646,6 +2673,7 @@ export async function runWizard(): Promise<void> {
       unsearchableRelations,
       unreadableUpdatedAtIds,
       sampleImageUrl,
+      sampleListingUrl,
       sampleListing,
     } = await probeInventoryResource(validationAdapter, config.resources.inventory);
     hasUnservableListingUrls = unservableListingUrlIds.length > 0;
@@ -2660,6 +2688,7 @@ export async function runWizard(): Promise<void> {
     const imageWarning = formatUnservableImageWarning(unservableImageIds);
     if (imageWarning) console.warn(`Warning: ${imageWarning}`);
     if (hasPhotos) console.log(formatPhotoAddressPreview(sampleImageUrl));
+    if (hasListingUrlAttribute) console.log(formatListingLinkPreview(sampleListingUrl));
     const updatedAtWarning = formatUnreadableUpdatedAtWarning(unreadableUpdatedAtIds);
     if (updatedAtWarning) console.warn(`Warning: ${updatedAtWarning}`);
     const listingUrlWarning = formatUnservableListingUrlWarning(unservableListingUrlIds);

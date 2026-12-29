@@ -139,7 +139,10 @@ export interface InventoryResourceConfig {
   updatedAtEpoch?: 's' | 'ms';
   /** Public http(s) address, with any folder, used to resolve relative image paths. */
   imageUrlPrefix?: string;
-  /** Public http(s) origin for relative listing links; defaults to the origin of imageUrlPrefix. */
+  /**
+   * Public http(s) address for relative listing links, with any folder a bare
+   * slug belongs under; defaults to the origin of imageUrlPrefix.
+   */
   listingUrlOrigin?: string;
   fields: Record<string, string>;
   /** Unit of the `fields.price` column; omitted means the number is published as it is. */
@@ -152,6 +155,8 @@ export interface InventoryResourceConfig {
   priceFallback?: string | false;
   /** Values used by the source system for each Kasbly inventory status. */
   statusValues?: StatusValuesConfig;
+  /** Source values setup was told to leave unmapped; only a setup rerun reads them. */
+  unmappedStatusValues?: string[];
   /** Non-sellable status assigned when a source value is not in statusValues. */
   unknownStatusPolicy?: UnknownStatusPolicy;
   attributes?: Record<string, string>;

@@ -628,7 +628,7 @@ export function mapRowToInventoryItem(
 
   // WordPress and Magento frequently keep the public listing path in a
   // permalink/href column rather than storing an absolute URL. Join it to the
-  // configured link origin so Kasbly receives a customer-safe URL.
+  // configured link address so Kasbly receives a customer-safe URL.
   for (const key of LISTING_URL_ATTRIBUTE_KEYS) {
     const value = attributes[key];
     if (typeof value !== 'string') continue;
@@ -842,7 +842,7 @@ export function normalizeImageUrls(value: unknown, imageUrlPrefix?: string): str
 
   if (/^https?:\/\//i.test(url)) return [url];
 
-  const prefix = getImageUrlPrefix(imageUrlPrefix);
+  const prefix = getUrlPrefix(imageUrlPrefix);
   if (!prefix || url.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(url)) return [];
 
   if (url.startsWith('/')) return [`${prefix}${url}`];
@@ -860,11 +860,29 @@ export function normalizeListingUrl(value: unknown, listingUrlBase?: string): st
   if (!url) return undefined;
   if (/^https?:\/\//i.test(url)) return url;
 
-  // Links only ever take the origin, even when photos live in a folder under it.
-  const origin = parseUrlBase(listingUrlBase)?.origin;
-  if (!origin || url.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(url)) return undefined;
+  const base = parseUrlBase(listingUrlBase);
+  if (!base || url.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(url)) return undefined;
 
-  return url.startsWith('/') ? `${origin}${url}` : `${origin}/${url}`;
+  // A leading `/` is a path from the site root, so only a bare value such as a
+  // slug goes under the base's folder.
+  return url.startsWith('/') ? `${base.origin}${url}` : `${getUrlPrefix(listingUrlBase)}/${url}`;
+}
+
+/**
+ * One product link from the row as it would be served, and whether the link
+ * address was joined to it. `handle` is never one.
+ */
+export function getSampleListingUrl(
+  row: Record<string, unknown>,
+  config: InventoryResourceConfig,
+): { url: string; joined: boolean } | undefined {
+  for (const key of LISTING_URL_ATTRIBUTE_KEYS) {
+    const columnExpr = config.attributes?.[key];
+    const value = columnExpr ? resolveColumnValue(row, columnExpr) : undefined;
+    const url = normalizeListingUrl(value, getListingUrlBase(config));
+    if (url) return { url, joined: url !== String(value).trim() };
+  }
+  return undefined;
 }
 
 /** Return configured listing URL values that leave the row without a public URL. */
@@ -888,8 +906,9 @@ export function getUnservableListingUrlValues(
   return unservable;
 }
 
+/** The link address as set, else the photo host without the photo folder. */
 function getListingUrlBase(config: InventoryResourceConfig): string | undefined {
-  return config.listingUrlOrigin || config.imageUrlPrefix;
+  return config.listingUrlOrigin || parseUrlBase(config.imageUrlPrefix)?.origin;
 }
 
 /** Parse a configured public address, defensively ignoring invalid legacy config. */
@@ -903,9 +922,9 @@ function parseUrlBase(value: string | undefined): URL | undefined {
   }
 }
 
-/** The photo base: origin plus any folder, without a trailing slash. */
-function getImageUrlPrefix(imageUrlPrefix: string | undefined): string | undefined {
-  const url = parseUrlBase(imageUrlPrefix);
+/** A public address: origin plus any folder, without a trailing slash. */
+function getUrlPrefix(address: string | undefined): string | undefined {
+  const url = parseUrlBase(address);
   return url && `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
 }
 

@@ -38,7 +38,7 @@ export async function readStatusNames(
   );
   return new Map(
     result.rows.flatMap((row) => {
-      // Status names are matched against English words.
+      // English is preferred; statusFromName also knows common Arabic names.
       const label = String(pickTranslation(row.label, 'en') ?? '').trim();
       return label ? [[toStatusValueToken(row.value), label] as const] : [];
     }),

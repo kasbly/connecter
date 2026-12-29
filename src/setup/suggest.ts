@@ -106,6 +106,23 @@ function pickPriceBesideSalePrice(columns: IntrospectedColumn[]): string | undef
   return undefined;
 }
 
+// `name_ar`, `titleEn`, `description_english`.
+const LANGUAGE_SUFFIX = '_?(ar|en|arabic|english)';
+
+/** `name_ar` is `name` in `ar`; a name without a language suffix is its own stem. */
+export function splitColumnLanguage(name: string): { stem: string; language?: 'ar' | 'en' } {
+  const suffix = new RegExp(`${LANGUAGE_SUFFIX}$`, 'i').exec(name);
+  if (!suffix) return { stem: name.toLowerCase() };
+  return {
+    stem: name.slice(0, suffix.index).toLowerCase(),
+    language: suffix[1]!.toLowerCase().startsWith('a') ? 'ar' : 'en',
+  };
+}
+
+function languageColumn(stems: string): RegExp {
+  return new RegExp(`^(${stems})${LANGUAGE_SUFFIX}$`, 'i');
+}
+
 // Standard field mappings — ordered by priority
 const FIELD_PATTERNS: {
   target: string;
@@ -113,6 +130,8 @@ const FIELD_PATTERNS: {
   // Each stage is tried only when no column matched an earlier one, so a plain
   // `title` column still beats a localised one regardless of column order.
   fallbackStages?: RegExp[][];
+  // May come in one column per language; the published one is tried first.
+  localized?: boolean;
   type: 'field' | 'attribute';
 }[] = [
   {
@@ -120,9 +139,8 @@ const FIELD_PATTERNS: {
     patterns: [/^title$/i, /^name$/i, /^(product|listing|item)_?(name|title)$/i],
     // Bilingual catalogs (title_ar/title_en/name_ar/name_en, ...) have no plain
     // `title`, which left the required title unmapped on Enter (#32814).
-    fallbackStages: [
-      [/^(title|name|(product|listing|item)_?(name|title))_?(ar|en|arabic|english)$/i],
-    ],
+    fallbackStages: [[languageColumn('title|name|(product|listing|item)_?(name|title)')]],
+    localized: true,
     type: 'field',
   },
   {
@@ -141,11 +159,19 @@ const FIELD_PATTERNS: {
     type: 'field',
   },
   { target: 'currency', patterns: [/^currency$/i, /^currency_?code$/i], type: 'field' },
-  { target: 'category', patterns: [/^category$/i, /^type$/i, /^product_?type$/i], type: 'field' },
+  {
+    target: 'category',
+    patterns: [/^category$/i, /^type$/i, /^product_?type$/i],
+    fallbackStages: [[languageColumn('category|type|product_?type')]],
+    localized: true,
+    type: 'field',
+  },
   { target: 'status', patterns: [/^status$/i, /^state$/i, /^listing_?status$/i], type: 'field' },
   {
     target: 'description',
     patterns: [/^description$/i, /^desc$/i, /^details$/i, /^body$/i],
+    fallbackStages: [[languageColumn('description|desc|details|body')]],
+    localized: true,
     type: 'field',
   },
   {
@@ -306,14 +332,17 @@ export function assignAttributeKeys(input: {
   return { keyByColumn, notes };
 }
 
-// Columns to suggest as published filter
+// Yes/no columns where `true` means the row is for sale.
 const PUBLISHED_PATTERNS = [
   /^published$/i,
   /^is_?active$/i,
   /^active$/i,
   /^is_?published$/i,
-  /^visible$/i,
+  /^(is_?)?visible$/i,
+  /^(is_?)?enabled$/i,
 ];
+// A date the row goes live on; empty means it is not published yet.
+const PUBLISHED_AT_PATTERN = /^published_?at$/i;
 
 const IN_STOCK_PATTERNS = [
   /^is_?in_?stock$/i,
@@ -328,6 +357,8 @@ const IN_STOCK_PATTERNS = [
 
 // Columns to suggest as soft-delete filter
 const SOFT_DELETE_PATTERNS = [/^deleted_?at$/i, /^removed_?at$/i, /^archived_?at$/i];
+// Yes/no columns where `true` takes the row off sale.
+const OFF_SALE_FLAG = /^(?:is_?)?(deleted|removed|archived|disabled|hidden)$/i;
 
 // Image table indicators
 const IMAGE_COLUMN_PATTERNS = [/url$/i, /^image/i, /^photo/i, /^picture/i, /^thumbnail/i, /^src$/i];
@@ -359,19 +390,27 @@ const TENANT_COLUMN_PATTERNS = [
   /^company_?id$/i,
 ];
 
-export function suggestFieldMappings(columns: IntrospectedColumn[]): FieldSuggestion[] {
+export function suggestFieldMappings(
+  columns: IntrospectedColumn[],
+  publishLanguage?: string,
+): FieldSuggestion[] {
   const suggestions: FieldSuggestion[] = [];
   const usedColumns = new Set<string>();
+  const inLanguage = (column: IntrospectedColumn) =>
+    Number(splitColumnLanguage(column.name).language === publishLanguage);
+  const publishedFirst = publishLanguage
+    ? [...columns].sort((a, b) => inLanguage(b) - inLanguage(a))
+    : columns;
 
   // First pass: match standard fields (high-priority)
-  for (const { target, patterns, fallbackStages, type } of FIELD_PATTERNS) {
+  for (const { target, patterns, fallbackStages, localized, type } of FIELD_PATTERNS) {
     let matchedTarget = false;
     const besideSale = target === 'price' ? pickPriceBesideSalePrice(columns) : undefined;
     const stages = [patterns, ...(fallbackStages ?? [])];
     // The name matched one of the price patterns, so it is safe in a RegExp.
     if (besideSale) stages.unshift([new RegExp(`^${besideSale}$`)]);
     for (const stage of stages) {
-      for (const col of columns) {
+      for (const col of localized ? publishedFirst : columns) {
         if (matchedTarget) break;
         if (usedColumns.has(col.name)) continue;
         for (const pattern of stage) {
@@ -427,21 +466,40 @@ export function suggestFieldMappings(columns: IntrospectedColumn[]): FieldSugges
   return suggestions;
 }
 
-export function suggestPublishedColumn(
-  columns: IntrospectedColumn[],
-): { column: string; expression: string } | null {
-  for (const col of columns) {
-    if (!PUBLISHED_PATTERNS.some((pattern) => pattern.test(col.name))) continue;
+/** One Step 4 question about which rows are for sale. */
+export interface RowFilterSuggestion {
+  column: string;
+  /** The `baseFilter` clause, naming `column` unquoted. */
+  expression: string;
+  question: string;
+}
 
-    const type = col.type.trim().toLowerCase();
-    if (type === 'boolean' || type === 'bool') {
-      return { column: col.name, expression: `${col.name} = true` };
+/** Says what happens to a row whose column is empty, when the column can be. */
+function rowFilterQuestion(lead: string, column: IntrospectedColumn, ifEmpty: string): string {
+  const empty = column.nullable ? `; rows where it is empty ${ifEmpty}` : '';
+  return `${lead} (detected column: ${column.name}${empty})`;
+}
+
+const isBooleanType = (type: string): boolean => type === 'boolean' || type === 'bool';
+
+/** Every column that says whether a row is published: yes/no, 0/1 or `published_at`. */
+export function suggestPublishedColumns(columns: IntrospectedColumn[]): RowFilterSuggestion[] {
+  return columns.flatMap((column) => {
+    const { name } = column;
+    const type = column.type.trim().toLowerCase();
+    if (PUBLISHED_AT_PATTERN.test(name)) {
+      // A time of day has no date to compare with today.
+      if (!/^(date$|timestamp)/.test(type)) return [];
+      const lead = 'Only expose items published on or before now?';
+      const question = rowFilterQuestion(lead, column, 'are hidden');
+      return [{ column: name, expression: `${name} <= now()`, question }];
     }
-    if (NUMERIC_TYPES.has(type)) {
-      return { column: col.name, expression: `${col.name} <> 0` };
-    }
-  }
-  return null;
+    if (!PUBLISHED_PATTERNS.some((pattern) => pattern.test(name))) return [];
+    if (!isBooleanType(type) && !NUMERIC_TYPES.has(type)) return [];
+    const expression = isBooleanType(type) ? `${name} = true` : `${name} <> 0`;
+    const question = rowFilterQuestion('Only expose published items?', column, 'are hidden');
+    return [{ column: name, expression, question }];
+  });
 }
 
 /**
@@ -465,13 +523,92 @@ export function suggestInStockFilter(
   return null;
 }
 
-export function suggestSoftDeleteColumn(columns: IntrospectedColumn[]): string | null {
-  for (const col of columns) {
-    for (const pattern of SOFT_DELETE_PATTERNS) {
-      if (pattern.test(col.name)) return col.name;
+// Stock levels held in their own table. A name with more words, such as
+// `stock_movements` or `purchase_inventory`, records something else.
+const STOCK_TABLE_PATTERN = /^_?(inventory|inventories|stocks?|(stock|inventory)_?levels?)$/i;
+// What can still be sold wins over the count in the warehouse.
+const SELLABLE_QUANTITY_PATTERN = /^(available_?quantity|quantity_?available)$/i;
+const ON_HAND_PATTERN = /^(quantity_?)?on_?hand$/i;
+
+export interface StockTableSuggestion {
+  table: string;
+  /** The stock column holding the listing's key, and the listing column it references. */
+  foreignKeyColumn: string;
+  toColumn: string;
+  quantityColumn: string;
+  /** A boolean in-stock column rather than a count. */
+  isFlag: boolean;
+}
+
+function pickStockColumn(
+  columns: IntrospectedColumn[],
+): Pick<StockTableSuggestion, 'quantityColumn' | 'isFlag'> | null {
+  const count = (pattern: RegExp) =>
+    columns.find(
+      (col) => pattern.test(col.name) && NUMERIC_TYPES.has(col.type.trim().toLowerCase()),
+    );
+  const sellable = count(SELLABLE_QUANTITY_PATTERN);
+  if (sellable) return { quantityColumn: sellable.name, isFlag: false };
+  const usual = suggestInStockFilter(columns);
+  if (usual) return { quantityColumn: usual.column, isFlag: usual.expression.endsWith('= true') };
+  const onHand = count(ON_HAND_PATTERN);
+  return onHand ? { quantityColumn: onHand.name, isFlag: false } : null;
+}
+
+/**
+ * Stock tables of the listing table: named like stock levels (also after the
+ * listing table, as in `product_stock`), with a single-column foreign key to it
+ * and a quantity or in-stock column.
+ */
+export function suggestStockTables(
+  mainTable: string,
+  tables: IntrospectedTable[],
+  foreignKeys: ForeignKeyInfo[],
+): StockTableSuggestion[] {
+  const owners = [mainTable, singularName(mainTable)].map((name) => name.toLowerCase());
+  return tables.flatMap((table) => {
+    const name = table.name.toLowerCase();
+    const bareNames = [
+      name,
+      ...owners.filter((owner) => name.startsWith(owner)).map((owner) => name.slice(owner.length)),
+    ];
+    if (table.name === mainTable || !bareNames.some((bare) => STOCK_TABLE_PATTERN.test(bare))) {
+      return [];
     }
-  }
-  return null;
+    const own = foreignKeys.filter((fk) => fk.fromTable === table.name);
+    const keys = own.filter(
+      (fk) =>
+        fk.toTable === mainTable &&
+        own.filter((other) => other.constraintName === fk.constraintName).length === 1,
+    );
+    const key = keys.find((fk) => isKeyNamedFor(fk.fromColumn, mainTable)) ?? keys[0];
+    const stock = pickStockColumn(table.columns);
+    if (!key || !stock) return [];
+    return [
+      { table: table.name, foreignKeyColumn: key.fromColumn, toColumn: key.toColumn, ...stock },
+    ];
+  });
+}
+
+/**
+ * Every column that takes a row off sale: a `deleted_at`-style date, or a yes/no
+ * or 0/1 flag. An empty flag keeps the row: `= false` alone would hide it.
+ */
+export function suggestSoftDeleteColumns(columns: IntrospectedColumn[]): RowFilterSuggestion[] {
+  return columns.flatMap((column) => {
+    const { name } = column;
+    if (SOFT_DELETE_PATTERNS.some((pattern) => pattern.test(name))) {
+      const question = `Exclude soft-deleted items? (detected column: ${name})`;
+      return [{ column: name, expression: `${name} IS NULL`, question }];
+    }
+    const word = OFF_SALE_FLAG.exec(name)?.[1]?.toLowerCase();
+    const type = column.type.trim().toLowerCase();
+    if (word === undefined || (!isBooleanType(type) && !NUMERIC_TYPES.has(type))) return [];
+    const expression = isBooleanType(type) ? `${name} IS NOT TRUE` : `COALESCE(${name}, 0) = 0`;
+    const kind = word === 'deleted' || word === 'removed' ? 'soft-deleted' : word;
+    const question = rowFilterQuestion(`Exclude ${kind} items?`, column, 'stay listed');
+    return [{ column: name, expression, question }];
+  });
 }
 
 /**
@@ -1045,7 +1182,7 @@ export function findStatusLookup(
   return undefined;
 }
 
-// Names a status table commonly uses. Anything else stays unmapped until answered.
+// Names a status column or table commonly uses. Anything else stays unmapped until answered.
 const STATUS_NAMES = new Map<string, InventoryStatus>([
   ['active', 'ACTIVE'],
   ['available', 'ACTIVE'],
@@ -1058,11 +1195,33 @@ const STATUS_NAMES = new Map<string, InventoryStatus>([
   ['sold', 'SOLD'],
   ['sold out', 'SOLD'],
   ['expired', 'EXPIRED'],
+  ['متاح', 'ACTIVE'],
+  ['متاحة', 'ACTIVE'],
+  ['متوفر', 'ACTIVE'],
+  ['متوفرة', 'ACTIVE'],
+  ['متاح للبيع', 'ACTIVE'],
+  ['معروض للبيع', 'ACTIVE'],
+  ['للبيع', 'ACTIVE'],
+  ['منشور', 'ACTIVE'],
+  ['منشورة', 'ACTIVE'],
+  ['نشط', 'ACTIVE'],
+  ['نشطة', 'ACTIVE'],
+  ['مسودة', 'DRAFT'],
+  ['محجوز', 'RESERVED'],
+  ['محجوزة', 'RESERVED'],
+  ['مباع', 'SOLD'],
+  ['مباعة', 'SOLD'],
+  ['تم البيع', 'SOLD'],
+  ['نفدت الكمية', 'SOLD'],
+  ['منتهي', 'EXPIRED'],
+  ['منتهية', 'EXPIRED'],
 ]);
 
 export function statusFromName(name: string): InventoryStatus | undefined {
   return STATUS_NAMES.get(
     name
+      // Arabic vowel marks and elongation do not change the word.
+      .replace(/[\u0640\u064B-\u065F\u0670]/g, '')
       .trim()
       .toLowerCase()
       .replace(/[\s_-]+/g, ' '),
@@ -1486,7 +1645,8 @@ export function suggestSearchableColumns(
   for (const col of columns) {
     if (!isTextColumn(col) && !col.translationLanguages) continue;
 
-    const matchesPattern = SEARCHABLE_PATTERNS.some((p) => p.test(col.name));
+    const { stem } = splitColumnLanguage(col.name);
+    const matchesPattern = SEARCHABLE_PATTERNS.some((p) => p.test(col.name) || p.test(stem));
     const isIdentifier = IDENTIFIER_SEARCHABLE_PATTERNS.some((p) => p.test(col.name));
     if (matchesPattern && (!col.isPrimaryKey || isIdentifier)) {
       suggestions.push({ columnName: col.name, confidence: 'high' });

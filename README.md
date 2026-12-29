@@ -158,6 +158,28 @@ Setup recognises a variants table by a single-column foreign key and a name endi
 `variants`, `variations`, `skus`, `_sizes` or `_options` that matches the parent
 (`product_variants` for `products`). For other names, write a view like this yourself.
 
+#### Stock tables
+
+When stock is kept in its own table (`inventories.product_id`, `inventories.quantity`),
+setup asks `Only expose items in stock? (inventories.quantity)` and writes the answer to
+`baseFilter`. A listing is in stock when any of its rows is:
+
+```yaml
+baseFilter: >-
+  EXISTS (SELECT 1 FROM "public"."inventories" AS stock_row
+  WHERE stock_row."product_id" = "products"."id" AND stock_row."quantity" > 0)
+```
+
+A listing with no row at all may be sold out or simply not tracked, so you choose whether
+to hide it (the default) or keep it. Keeping it adds `OR NOT EXISTS (...)` for the same
+rows.
+
+Setup recognises a table named `inventory`, `inventories`, `stock`, `stocks`,
+`stock_levels` or `inventory_levels` (also after the listing table, as in
+`product_stock`), with a single-column foreign key to the listing table and a quantity or
+in-stock column. Order lines, stock movements and purchases are not stock levels. The
+connector's database user needs `SELECT` on the stock table too.
+
 #### Status tables
 
 A status held in its own table (`products.status_id` → `statuses.id`) is mapped as the
@@ -475,9 +497,14 @@ resources:
     # `products/a.jpg` and `/products/a.jpg` both become `/media/products/a.jpg`.
     imageUrlPrefix: 'https://shop.example.com/media/'
 
-    # Optional public origin (no path) for relative listing links. Omit to use
-    # the origin of imageUrlPrefix; set it when photos live on another host.
-    # listingUrlOrigin: 'https://shop.example.com'
+    # Optional public address for relative listing links. Omit to use the origin
+    # of imageUrlPrefix; set it when photos live on another host, or to name the
+    # folder product pages live in when the column holds bare slugs:
+    # with `https://shop.example.com/products/` (the trailing `/` is optional),
+    # `blue-shirt` becomes `/products/blue-shirt`. A value starting with `/` is a
+    # path from the site root and skips the folder. Setup shows one resolved link
+    # before saving. A `handle` attribute is never joined to this address.
+    # listingUrlOrigin: 'https://shop.example.com/products/'
 
     # Source-system values for Kasbly's accepted status tokens.
     # Omit the whole block to accept ACTIVE, DRAFT, RESERVED, SOLD, and EXPIRED
@@ -556,6 +583,35 @@ temporarily while a valid CA bundle is configured.
 | `year`       | Lowercase column      | `SELECT year ...`             |
 | `'"makeEn"'` | Case-sensitive column | `SELECT "makeEn" ...`         |
 | `"'KRW'"`    | Literal string value  | Returns `"KRW"` for every row |
+
+### Rows That Are Not for Sale
+
+Setup asks one question for each column below on the listing table, and saves a
+`baseFilter` clause for each one you accept:
+
+| Column                                                 | Type            | Rows kept                              | Empty value |
+| ------------------------------------------------------ | --------------- | -------------------------------------- | ----------- |
+| `deleted_at`, `removed_at`, `archived_at`              | any             | `"deleted_at" IS NULL`                 | listed      |
+| `deleted`, `removed`, `archived`, `disabled`, `hidden` | yes/no          | `"is_deleted" IS NOT TRUE`             | listed      |
+| the same names                                         | 0/1             | `COALESCE("is_deleted", 0) = 0`        | listed      |
+| `published`, `active`, `visible`, `enabled`            | yes/no, 0/1     | `"enabled" = true` or `"enabled" <> 0` | hidden      |
+| `published_at`                                         | date, timestamp | `"published_at" <= now()`              | hidden      |
+
+The yes/no and 0/1 names are also matched with an `is_` prefix, such as `is_deleted`.
+A first setup, or a switch to another table, answers Yes to each by default. A rerun on the
+same table defaults to what the saved filter does, so answer Yes to a question that an
+earlier version of setup did not ask. `published_at <= now()` compares with the database
+clock: if the column has no time zone, check that it holds the database's local time.
+
+### One Column per Language
+
+When the title, description or category comes in columns such as `name_ar` and `name_en`
+(suffix `ar`, `en`, `arabic` or `english`), setup asks once which language to publish and
+preselects that column for each of them. Every language of a mapped title, description or
+category is ticked for search, so a customer can ask in either one. A plain `title`,
+`description` or `category` column is still preselected over the language columns, and a
+rerun keeps your saved answers. An empty value in the published column does not fall back
+to the other language.
 
 ### Translated Names (JSON by Language)
 
@@ -647,6 +703,12 @@ Once a status column **is** mapped, a source value that none of the `statusValue
 is treated as drift rather than a declaration. Those rows are reported as `unknownStatusPolicy`
 (default `DRAFT`) and stay out of customer-facing search until you add the value to `statusValues`.
 `/diagnostics` names any such values under `unknownStatusValues`.
+
+In a text or enum status column, as in a status table, setup preselects values it knows, such as
+`available`, `published`, `for_sale`, `in stock`, `on hold`, `sold out`, متاح or مباع. Any other
+value stays unmapped until you answer. Values you leave unmapped are saved under
+`unmappedStatusValues`, so a setup rerun keeps that answer; the connector does not use this list
+at runtime.
 
 A blank cell is one of those values. SQL `NULL` and a value that is empty after trimming are both
 the empty string `""` in `statusValues` and in `unknownStatusValues`. Setup asks about that value
@@ -857,7 +919,7 @@ the catalog tables and views you publish, then enter it in `npm run setup`:
 CREATE ROLE kasbly_connector LOGIN PASSWORD 'choose-a-strong-password';
 GRANT CONNECT ON DATABASE your_database TO kasbly_connector;
 GRANT USAGE ON SCHEMA public TO kasbly_connector;
--- Every table or view the inventory reads, including photo, lookup, and join tables
+-- Every table or view the inventory reads, including photo, lookup, join, and stock tables
 GRANT SELECT ON public.products, public.product_images TO kasbly_connector;
 ```
 

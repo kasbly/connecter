@@ -24,9 +24,10 @@ import {
   suggestPriceFallback,
   suggestIdColumn,
   suggestUpdatedAtColumn,
-  suggestPublishedColumn,
+  suggestPublishedColumns,
   suggestInStockFilter,
-  suggestSoftDeleteColumn,
+  suggestStockTables,
+  suggestSoftDeleteColumns,
   suggestRelations,
   suggestLookups,
   suggestJoins,
@@ -145,6 +146,31 @@ describe('suggestFieldMappings', () => {
 
       expect(suggestions.find((s) => s.suggestedMapping === 'price')?.columnName).toBe(charged);
     }
+  });
+
+  it('preselects the published language of title, description and category', () => {
+    const columns = ['name_en', 'name_ar', 'description_en', 'description_ar', 'category_en'].map(
+      (name) => col(name),
+    );
+    const mapped = (language: string) =>
+      Object.fromEntries(
+        suggestFieldMappings([...columns, col('category_ar')], language).map((s) => [
+          s.suggestedMapping,
+          s.columnName,
+        ]),
+      );
+
+    for (const language of ['ar', 'en']) {
+      expect(mapped(language)).toEqual({
+        title: `name_${language}`,
+        description: `description_${language}`,
+        category: `category_${language}`,
+      });
+    }
+    const plain = suggestFieldMappings([...columns, col('description'), col('category')], 'ar');
+    expect(plain.map((s) => s.columnName)).toEqual(
+      expect.arrayContaining(['name_ar', 'description', 'category']),
+    );
   });
 
   it.each(['product_title', 'listingTitle', 'item_name', 'product_title_ar'])(
@@ -453,37 +479,76 @@ describe('suggestUpdatedAtColumn', () => {
   });
 });
 
-describe('suggestPublishedColumn', () => {
-  it.each(['published', 'is_active', 'active', 'is_published', 'visible'])(
-    'uses a boolean predicate for %s',
-    (column) => {
-      expect(suggestPublishedColumn([col(column, 'boolean')])).toEqual({
-        column,
-        expression: `${column} = true`,
-      });
-    },
-  );
+/** The clauses a list of row filters would save, without the question text. */
+const expressions = (suggested: Array<{ expression: string }>) =>
+  suggested.map((filter) => filter.expression);
+
+describe('suggestPublishedColumns', () => {
+  it.each([
+    'published',
+    'is_active',
+    'active',
+    'is_published',
+    'visible',
+    'is_visible',
+    'enabled',
+    'is_enabled',
+    'isVisible',
+  ])('uses a boolean predicate for %s', (column) => {
+    expect(expressions(suggestPublishedColumns([col(column, 'boolean')]))).toEqual([
+      `${column} = true`,
+    ]);
+  });
 
   it.each(['smallint', 'integer', 'bigint', 'numeric'])(
     'uses a nonzero predicate for a %s published flag',
     (type) => {
-      expect(suggestPublishedColumn([col('is_active', type)])).toEqual({
-        column: 'is_active',
-        expression: 'is_active <> 0',
-      });
+      expect(expressions(suggestPublishedColumns([col('is_active', type)]))).toEqual([
+        'is_active <> 0',
+      ]);
     },
   );
 
-  it('skips text flags without guessing their active values', () => {
-    expect(suggestPublishedColumn([col('is_active', 'text')])).toBeNull();
-    expect(suggestPublishedColumn([col('published', 'text'), col('active', 'boolean')])).toEqual({
-      column: 'active',
-      expression: 'active = true',
-    });
+  it.each(['date', 'timestamp without time zone', 'timestamp with time zone', 'timestamptz'])(
+    'offers a %s published_at as published on or before now (#45528)',
+    (type) => {
+      const column = { ...col('published_at', type), nullable: false };
+
+      expect(suggestPublishedColumns([column])).toEqual([
+        {
+          column: 'published_at',
+          expression: 'published_at <= now()',
+          question: 'Only expose items published on or before now? (detected column: published_at)',
+        },
+      ]);
+    },
+  );
+
+  it('asks about every published column, not only the first (#45528)', () => {
+    const columns = [
+      col('is_active', 'boolean'),
+      col('publishedAt', 'timestamp'),
+      col('enabled', 'boolean'),
+    ];
+
+    expect(expressions(suggestPublishedColumns(columns))).toEqual([
+      'is_active = true',
+      'publishedAt <= now()',
+      'enabled = true',
+    ]);
   });
 
-  it('returns null when none found', () => {
-    expect(suggestPublishedColumn([col('name')])).toBeNull();
+  it('says that an empty value hides the row when the column can be empty (#45528)', () => {
+    const [filter] = suggestPublishedColumns([{ ...col('is_visible', 'boolean'), nullable: true }]);
+
+    expect(filter?.question).toContain('rows where it is empty are hidden');
+  });
+
+  it('skips text flags and times of day without guessing', () => {
+    expect(suggestPublishedColumns([col('is_active', 'text')])).toEqual([]);
+    expect(suggestPublishedColumns([col('published_at', 'text')])).toEqual([]);
+    expect(suggestPublishedColumns([col('published_at', 'time without time zone')])).toEqual([]);
+    expect(suggestPublishedColumns([col('name')])).toEqual([]);
   });
 });
 
@@ -578,10 +643,54 @@ describe('getInStockFilterDefault', () => {
   });
 });
 
-describe('suggestSoftDeleteColumn', () => {
-  it('finds deletedAt column', () => {
-    expect(suggestSoftDeleteColumn([col('deletedAt', 'timestamp')])).toBe('deletedAt');
-    expect(suggestSoftDeleteColumn([col('deleted_at', 'timestamp')])).toBe('deleted_at');
+describe('suggestSoftDeleteColumns', () => {
+  it.each(['deletedAt', 'deleted_at', 'removed_at', 'archived_at'])('finds %s', (column) => {
+    expect(expressions(suggestSoftDeleteColumns([col(column, 'timestamp')]))).toEqual([
+      `${column} IS NULL`,
+    ]);
+  });
+
+  it.each([
+    'is_deleted',
+    'deleted',
+    'isDeleted',
+    'is_removed',
+    'is_archived',
+    'archived',
+    'disabled',
+    'is_disabled',
+    'hidden',
+    'is_hidden',
+  ])('keeps rows where the yes/no %s flag is not true, empty ones too (#45528)', (column) => {
+    expect(expressions(suggestSoftDeleteColumns([col(column, 'boolean')]))).toEqual([
+      `${column} IS NOT TRUE`,
+    ]);
+  });
+
+  it('keeps rows where a 0/1 flag is 0 or empty (#45528)', () => {
+    expect(expressions(suggestSoftDeleteColumns([col('is_deleted', 'smallint')]))).toEqual([
+      'COALESCE(is_deleted, 0) = 0',
+    ]);
+  });
+
+  it('asks about every column and names what it excludes (#45528)', () => {
+    const suggested = suggestSoftDeleteColumns([
+      col('deleted_at', 'timestamp'),
+      { ...col('archived', 'boolean'), nullable: true },
+      { ...col('is_hidden', 'boolean'), nullable: false },
+    ]);
+
+    expect(suggested.map((filter) => filter.question)).toEqual([
+      'Exclude soft-deleted items? (detected column: deleted_at)',
+      'Exclude archived items? (detected column: archived; rows where it is empty stay listed)',
+      'Exclude hidden items? (detected column: is_hidden)',
+    ]);
+  });
+
+  it('skips text flags and look-alike names', () => {
+    const columns = [col('hidden', 'text'), col('deleted_by', 'integer'), col('undeleted', 'bool')];
+
+    expect(suggestSoftDeleteColumns(columns)).toEqual([]);
   });
 });
 
@@ -1014,6 +1123,12 @@ describe('status lookup tables (#44474)', () => {
     expect(
       ['Available', ' for_sale ', 'In-Stock', 'SOLD OUT', 'Draft', 'On hold'].map(statusFromName),
     ).toEqual(['ACTIVE', 'ACTIVE', 'ACTIVE', 'SOLD', 'DRAFT', 'RESERVED']);
+    expect(
+      ['متاح', 'متوفرة', 'منشور', 'مسودة', 'محجوز', 'مُباع', 'تم_البيع', 'منتهي'].map(
+        statusFromName,
+      ),
+    ).toEqual(['ACTIVE', 'ACTIVE', 'ACTIVE', 'DRAFT', 'RESERVED', 'SOLD', 'SOLD', 'EXPIRED']);
+    expect(statusFromName('غير متاح')).toBeUndefined();
     expect(statusFromName('Unavailable')).toBeUndefined();
     expect(statusFromName('California')).toBeUndefined();
   });
@@ -1192,6 +1307,14 @@ describe('suggestJoinColumn', () => {
 });
 
 describe('suggestSearchableColumns', () => {
+  it('suggests every language of a text column', () => {
+    const names = ['name_ar', 'name_en', 'descriptionAr', 'category_en'];
+
+    expect(suggestSearchableColumns(names.map((n) => col(n))).map((s) => s.columnName)).toEqual(
+      names,
+    );
+  });
+
   it('suggests text columns matching search patterns', () => {
     const columns = [
       col('id', 'integer', true),
@@ -1956,5 +2079,86 @@ describe('suggestJoins (#44472)', () => {
 
     expect(joins).toEqual([]);
     expect(unsupported).toEqual([]);
+  });
+});
+
+describe('suggestStockTables (#45529)', () => {
+  const table = (name: string, ...columns: IntrospectedColumn[]): IntrospectedTable => ({
+    name,
+    kind: 'table',
+    rowCount: 2,
+    columns: [col('id', 'integer', true), col('product_id', 'integer'), ...columns],
+  });
+  const fk = (fromTable: string, fromColumn = 'product_id', constraintName = fromColumn) => ({
+    constraintName,
+    fromTable,
+    fromColumn,
+    toTable: 'products',
+    toColumn: 'id',
+  });
+  const suggest = (stock: IntrospectedTable, keys: ForeignKeyInfo[] = [fk(stock.name)]) =>
+    suggestStockTables('products', [table('products'), stock], keys);
+  const quantity = col('quantity', 'integer');
+
+  it.each([
+    'inventory',
+    'inventories',
+    'stock',
+    'Stocks',
+    'stock_levels',
+    'inventory_levels',
+    'product_stock',
+    'products_inventory',
+    'ProductStockLevel',
+  ])('recognises %s', (name) => {
+    expect(suggest(table(name, quantity))).toEqual([
+      {
+        table: name,
+        foreignKeyColumn: 'product_id',
+        toColumn: 'id',
+        quantityColumn: 'quantity',
+        isFlag: false,
+      },
+    ]);
+  });
+
+  it.each([
+    'order_lines',
+    'order_items',
+    'stock_movements',
+    'inventory_transactions',
+    'purchases',
+    'purchase_stock',
+    'product_purchases',
+  ])('leaves %s alone', (name) => {
+    expect(suggest(table(name, quantity))).toEqual([]);
+  });
+
+  it.each([
+    [[col('in_stock', 'boolean')], 'in_stock', true],
+    [[col('on_hand', 'integer')], 'on_hand', false],
+    [[quantity, col('available_quantity', 'integer')], 'available_quantity', false],
+  ])('reads the stock column of %j', (columns, quantityColumn, isFlag) => {
+    expect(suggest(table('inventory', ...columns))).toMatchObject([{ quantityColumn, isFlag }]);
+  });
+
+  it('needs a stock column and a single-column key to the listing table', () => {
+    const stock = table('inventory', quantity);
+    expect(suggest(table('inventory', col('note')))).toEqual([]);
+    expect(suggest(stock, [])).toEqual([]);
+    expect(
+      suggest(stock, [
+        fk('inventory', 'product_id', 'composite'),
+        fk('inventory', 'id', 'composite'),
+      ]),
+    ).toEqual([]);
+  });
+
+  it('joins through the key named for the listing when there are two', () => {
+    const stock = table('inventory', col('replaces_id', 'integer'), quantity);
+
+    expect(suggest(stock, [fk('inventory', 'replaces_id'), fk('inventory')])).toMatchObject([
+      { foreignKeyColumn: 'product_id' },
+    ]);
   });
 });

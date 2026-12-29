@@ -248,6 +248,23 @@ describe('getStatusValueDefault', () => {
     expect(getStatusValueDefault('')).toBe(UNMAPPED_FIELD_VALUE);
     expect(getStatusValueDefault('', { ACTIVE: [''] })).toBe('ACTIVE');
   });
+
+  it('reads a plain column with the status table name list (#45530)', () => {
+    expect(
+      ['available', 'published', 'for_sale', 'in stock', 'on hold', 'sold out', 'متاح', 'مباع'].map(
+        (value) => getStatusValueDefault(value),
+      ),
+    ).toEqual(['ACTIVE', 'ACTIVE', 'ACTIVE', 'ACTIVE', 'RESERVED', 'SOLD', 'ACTIVE', 'SOLD']);
+    expect(getStatusValueDefault('2', undefined, 'متاح')).toBe('ACTIVE');
+    expect(getStatusValueDefault('غير متاح')).toBe(UNMAPPED_FIELD_VALUE);
+  });
+
+  it('keeps a saved answer over the name list', () => {
+    expect(getStatusValueDefault('Available', { SOLD: ['available'] })).toBe('SOLD');
+    expect(getStatusValueDefault('Available', {}, undefined, 'status', ['available'])).toBe(
+      UNMAPPED_FIELD_VALUE,
+    );
+  });
 });
 
 describe('mergeUnpromptedStatusValues', () => {
@@ -2656,7 +2673,7 @@ describe('runWizard', () => {
       if (message.startsWith('Public DNS name')) {
         return Promise.resolve('connector.merchant.example');
       }
-      if (message.startsWith('Public site origin')) {
+      if (message.startsWith('Public address for relative product links')) {
         return Promise.resolve('https://shop.example.com');
       }
       return Promise.resolve('reader');
@@ -5224,6 +5241,42 @@ describe('runWizard', () => {
       });
     });
 
+    describe('flag and published_at columns (#45528)', () => {
+      const saleColumns = [
+        { name: 'is_deleted', type: 'boolean' },
+        { name: 'archived', type: 'smallint' },
+        { name: 'enabled', type: 'boolean' },
+        { name: 'published_at', type: 'timestamp with time zone' },
+      ];
+      const clauses =
+        '"enabled" = true AND "published_at" <= now() AND "is_deleted" IS NOT TRUE ' +
+        'AND COALESCE("archived", 0) = 0';
+
+      it('asks about each one and accepting the defaults saves every clause', async () => {
+        // A table the saved config does not name takes the first-run defaults.
+        const { baseFilter } = await rerunWithBaseFilter('', saleColumns, undefined, {
+          configTable: 'old_products',
+        });
+
+        expect(baseFilter).toBe(clauses);
+      });
+
+      it('keeps its own saved clauses, and a No, on a rerun', async () => {
+        const saved = clauses.replace('"published_at" <= now() AND ', '');
+
+        const { baseFilter, logs } = await rerunWithBaseFilter(saved, saleColumns);
+
+        expect(baseFilter).toBe(saved);
+        expect(logs.join('\n')).not.toContain('Row filter (baseFilter) changed');
+        expect(promptMocks.confirm).toHaveBeenCalledWith(
+          expect.objectContaining({
+            message: expect.stringContaining('published on or before now'),
+            default: false,
+          }),
+        );
+      });
+    });
+
     it('keeps the hand-written filter on a table with no published, stock or soft-delete column', async () => {
       const { baseFilter } = await rerunWithBaseFilter(
         'visibility = \'public\' AND "isTest" = false',
@@ -5245,6 +5298,65 @@ describe('runWizard', () => {
       const again = await rerunWithBaseFilter(baseFilter!, []);
       expect(again.baseFilter).toBe(baseFilter);
       expect(again.logs.join('\n')).not.toContain('Row filter (baseFilter) changed');
+    });
+
+    describe('stock held in its own table (#45529)', () => {
+      const rows =
+        'SELECT 1 FROM "public"."inventories" AS stock_row ' +
+        'WHERE stock_row."product_id" = "products"."id"';
+      const inStock = `EXISTS (${rows} AND stock_row."quantity" > 0)`;
+      const keepUntracked = `(${inStock} OR NOT EXISTS (${rows}))`;
+      const question = 'Only expose items in stock? (inventories.quantity)';
+      const rerun = (baseFilter: string) =>
+        rerunWithBaseFilter(baseFilter, [], undefined, {
+          relatedTables: [
+            {
+              name: 'inventories',
+              kind: 'table',
+              rowCount: 2,
+              columns: [
+                { name: 'product_id', type: 'uuid', nullable: false, isPrimaryKey: false },
+                { name: 'quantity', type: 'integer', nullable: false, isPrimaryKey: false },
+              ],
+            },
+          ],
+          foreignKeys: [
+            {
+              constraintName: 'inventories_product',
+              fromTable: 'inventories',
+              fromColumn: 'product_id',
+              toTable: 'products',
+              toColumn: 'id',
+            },
+          ],
+        });
+      const askedDefault = () =>
+        promptMocks.select.mock.calls.find(([prompt]) => prompt.message === question)?.[0].default;
+
+      it.each([
+        ['no filter yet', '', 'in-stock', inStock],
+        ['the saved in-stock clause', inStock, 'in-stock', inStock],
+        ['the saved keep-untracked clause', keepUntracked, 'keep-untracked', keepUntracked],
+        [
+          'a hand-written rule about the stock table',
+          'id IN (SELECT product_id FROM inventories WHERE quantity > 5)',
+          'all',
+          '(id IN (SELECT product_id FROM inventories WHERE quantity > 5))',
+        ],
+      ])('asks with %s', async (_case, saved, answer, expected) => {
+        const { baseFilter } = await rerun(saved);
+
+        expect(askedDefault()).toBe(answer);
+        expect(baseFilter).toBe(expected);
+      });
+
+      it('keeps the saved clause beside a hand-written one without repeating it', async () => {
+        const saved = `${keepUntracked} AND ("store_id" = 42)`;
+        const { baseFilter, logs } = await rerun(saved);
+
+        expect(baseFilter).toBe(saved);
+        expect(logs.join('\n')).not.toContain('Row filter (baseFilter) changed');
+      });
     });
 
     it('still lets the operator remove a wizard-owned clause with an explicit No', async () => {
@@ -6282,7 +6394,7 @@ describe('runWizard', () => {
       if (message.startsWith('Public DNS name')) {
         return Promise.resolve('connector.merchant.example');
       }
-      if (message.startsWith('Public site origin')) {
+      if (message.startsWith('Public address for relative product links')) {
         return Promise.resolve('https://shop.example.com');
       }
       return Promise.resolve('reader');
@@ -6366,7 +6478,12 @@ describe('runWizard', () => {
       photoBase: 'https://shop.example.com/media/',
       savedLinkOrigin: undefined,
     },
-  ])('$label and previews one photo address before saving (#44261)', async (testCase) => {
+    {
+      label: 'product pages in a folder on the photo host keep that folder',
+      photoBase: 'https://shop.example.com/media/',
+      savedLinkOrigin: 'https://shop.example.com/products/',
+    },
+  ])('$label and previews one photo and link address before saving', async (testCase) => {
     const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
     const previousDirectory = process.cwd();
     const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -6383,6 +6500,7 @@ describe('runWizard', () => {
       unservableImageIds: [],
       unservableListingUrlIds: [],
       sampleImageUrl,
+      sampleListingUrl: 'https://shop.example.com/products/blue-shirt',
     });
 
     promptMocks.select.mockImplementation(({ message }: { message: string }) => {
@@ -6414,7 +6532,7 @@ describe('runWizard', () => {
         if (message.startsWith('Public base address for relative photo paths')) {
           return Promise.resolve(testCase.photoBase);
         }
-        if (message.startsWith('Public site origin')) {
+        if (message.startsWith('Public address for relative product links')) {
           return Promise.resolve(testCase.savedLinkOrigin ?? offered);
         }
         return Promise.resolve('reader');
@@ -6459,6 +6577,9 @@ describe('runWizard', () => {
       expect(config.resources.inventory.imageUrlPrefix).toBe(testCase.photoBase);
       expect(config.resources.inventory.listingUrlOrigin).toBe(testCase.savedLinkOrigin);
       expect(consoleLog).toHaveBeenCalledWith(expect.stringContaining(sampleImageUrl));
+      expect(consoleLog).toHaveBeenCalledWith(
+        expect.stringContaining('https://shop.example.com/products/blue-shirt'),
+      );
     } finally {
       consoleLog.mockRestore();
       process.chdir(previousDirectory);
@@ -6500,7 +6621,7 @@ describe('runWizard', () => {
       if (message.startsWith('Public DNS name')) {
         return Promise.resolve('connector.merchant.example');
       }
-      if (message.startsWith('Public site origin')) {
+      if (message.startsWith('Public address for relative product links')) {
         return Promise.resolve('https://shop.example.com');
       }
       return Promise.resolve('reader');
@@ -6734,7 +6855,9 @@ describe('runWizard', () => {
         expect(missingUrlWarnings).toHaveLength(warns ? 1 : 0);
         // A handle never takes the site origin, so setup does not ask for one.
         expect(promptMocks.input).not.toHaveBeenCalledWith(
-          expect.objectContaining({ message: expect.stringContaining('Public site origin') }),
+          expect.objectContaining({
+            message: expect.stringContaining('Public address for relative product links'),
+          }),
         );
       } finally {
         consoleLog.mockRestore();
@@ -8478,6 +8601,7 @@ describe('runWizard', () => {
       const inventory = loadExistingSetupConfig(configPath, join(directory, '.env')).resources
         .inventory;
       expect(inventory.statusValues).toEqual({});
+      expect(inventory.unmappedStatusValues).toEqual([...sourceStatuses].sort());
       expect(inventory.unknownStatusPolicy).toBe('DRAFT');
       for (const status of sourceStatuses) {
         expect(
@@ -8871,9 +8995,10 @@ describe('runWizard', () => {
       ],
     });
 
-    expect(inventory.statusValues).toEqual({});
+    // `in_stock` is preselected by its name; nothing comes from the old column.
+    expect(inventory.statusValues).toEqual({ ACTIVE: ['in_stock'] });
     expect(listingStatus(inventory, 'for_sale', 'availability')).toBe('DRAFT');
-    expect(listingStatus(inventory, 'in_stock', 'availability')).toBe('DRAFT');
+    expect(listingStatus(inventory, 'in_stock', 'availability')).toBe('ACTIVE');
   });
 
   it.each([true, false])(
@@ -11529,6 +11654,31 @@ describe('runWizard with photos the listing points at (#44690)', () => {
     }));
 });
 
+/** Connection answers, the default confirms and the pre-ticked search columns. */
+function answerConnectionPrompts() {
+  promptMocks.input.mockImplementation(({ message }: { message: string }) => {
+    if (message.startsWith('Host')) return Promise.resolve('database.example.com');
+    if (message.startsWith('Port')) return Promise.resolve('5432');
+    if (message.startsWith('Database name')) return Promise.resolve('catalog');
+    if (message.startsWith('PostgreSQL schema')) return Promise.resolve('public');
+    if (message.startsWith('Fixed currency')) return Promise.resolve('SAR');
+    return Promise.resolve('reader');
+  });
+  promptMocks.password.mockResolvedValue('password');
+  promptMocks.confirm.mockImplementation(({ message }: { message: string }) =>
+    Promise.resolve(!message.startsWith('Does this database require TLS')),
+  );
+  promptMocks.checkbox.mockImplementation(({ message, choices }) =>
+    Promise.resolve(
+      message.startsWith('Which columns should be searchable')
+        ? choices
+            .filter((choice: { checked: boolean }) => choice.checked)
+            .map((choice: { value: string }) => choice.value)
+        : [],
+    ),
+  );
+}
+
 describe('translated JSON columns (#44691)', () => {
   it('offers JSON names by language, asks which to publish and keeps the answer', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
@@ -11566,27 +11716,7 @@ describe('translated JSON columns (#44691)', () => {
         return Promise.resolve(UNMAPPED_FIELD_VALUE);
       },
     );
-    promptMocks.input.mockImplementation(({ message }: { message: string }) => {
-      if (message.startsWith('Host')) return Promise.resolve('database.example.com');
-      if (message.startsWith('Port')) return Promise.resolve('5432');
-      if (message.startsWith('Database name')) return Promise.resolve('catalog');
-      if (message.startsWith('PostgreSQL schema')) return Promise.resolve('public');
-      if (message.startsWith('Fixed currency')) return Promise.resolve('SAR');
-      return Promise.resolve('reader');
-    });
-    promptMocks.password.mockResolvedValue('password');
-    promptMocks.confirm.mockImplementation(({ message }: { message: string }) =>
-      Promise.resolve(!message.startsWith('Does this database require TLS')),
-    );
-    promptMocks.checkbox.mockImplementation(({ message, choices }) =>
-      Promise.resolve(
-        message.startsWith('Which columns should be searchable')
-          ? choices
-              .filter((choice: { checked: boolean }) => choice.checked)
-              .map((choice: { value: string }) => choice.value)
-          : [],
-      ),
-    );
+    answerConnectionPrompts();
     vi.mocked(introspectDatabase).mockImplementation(async () => ({
       db: db as never,
       result: {
@@ -11629,6 +11759,77 @@ describe('translated JSON columns (#44691)', () => {
       expect(log.mock.calls.flat().join('\n')).toContain(
         'products.meta: its key "width" is not a language code',
       );
+    } finally {
+      log.mockRestore();
+      process.chdir(previousDirectory);
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('asks once which of two language columns to publish and searches both', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
+    const previousDirectory = process.cwd();
+    vi.clearAllMocks();
+    const localized = ['name', 'description', 'category'].flatMap((stem) => [
+      `${stem}_en`,
+      `${stem}_ar`,
+    ]);
+    let asked = 0;
+    promptMocks.select.mockImplementation(({ message, default: preselected }) => {
+      if (message.startsWith('Database type')) return Promise.resolve('postgres');
+      if (message.startsWith('Which table contains')) return Promise.resolve('products');
+      if (message.startsWith('Which column is the unique listing id')) return Promise.resolve('id');
+      if (message.startsWith('Which reverse proxy')) return Promise.resolve('none');
+      if (message.startsWith('Which language should be published')) {
+        asked++;
+        expect(preselected).toBe('ar');
+        return Promise.resolve('en');
+      }
+      if (message === 'Which column contains the currency?')
+        return Promise.resolve(FIXED_VALUE_FIELD_VALUE);
+      return Promise.resolve(preselected ?? UNMAPPED_FIELD_VALUE);
+    });
+    answerConnectionPrompts();
+    vi.mocked(introspectDatabase).mockImplementation(async () => ({
+      db: Object.assign(vi.fn(), { destroy: vi.fn().mockResolvedValue(undefined) }) as never,
+      result: {
+        tables: [
+          {
+            name: 'products',
+            kind: 'table',
+            rowCount: 2,
+            columns: ['id', ...localized, 'price'].map((name) => ({
+              name,
+              type: name === 'id' || name === 'price' ? 'integer' : 'text',
+              nullable: false,
+              isPrimaryKey: name === 'id',
+            })),
+          },
+        ],
+        foreignKeys: [],
+      },
+      retriedWithTls: false,
+    }));
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+
+    try {
+      process.chdir(directory);
+      for (let run = 0; run < 2; run++) {
+        await runWizard();
+        const inventory = loadExistingSetupConfig(
+          join(directory, 'connector.config.yml'),
+          join(directory, '.env'),
+        ).resources.inventory;
+        expect(inventory.fields).toMatchObject({
+          title: '"name_en"',
+          description: '"description_en"',
+          category: '"category_en"',
+        });
+        expect(inventory.searchableColumns).toEqual(localized.map((name) => `"${name}"`));
+        expect(inventory.publishLanguage).toBeUndefined();
+      }
+      // The rerun keeps the saved mappings without asking again.
+      expect(asked).toBe(1);
     } finally {
       log.mockRestore();
       process.chdir(previousDirectory);

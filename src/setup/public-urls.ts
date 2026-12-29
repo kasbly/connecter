@@ -1,5 +1,5 @@
 import { input } from '@inquirer/prompts';
-import { isSiteOrigin, isUrlBase } from '../config/config.schema.js';
+import { isUrlBase } from '../config/config.schema.js';
 import type { InventoryResourceConfig } from '../config/config.types.js';
 
 type PublicUrls = Pick<InventoryResourceConfig, 'imageUrlPrefix' | 'listingUrlOrigin'>;
@@ -51,15 +51,21 @@ export async function collectPublicUrls(options: {
   }
   if (hasListingUrls) {
     listingUrlOrigin = await askAddress(
-      'Public site origin for relative product links (for example https://shop.example.com). Leave blank when links are already absolute:',
+      'Public address for relative product links (for example https://shop.example.com, or https://shop.example.com/products/ when the column holds bare slugs such as blue-shirt). Leave blank when links are already absolute:',
       // The saved link address wins, so moving photos to a CDN keeps the links.
       listingUrlOrigin ?? originOf(existingInventory?.imageUrlPrefix) ?? originOf(imageUrlPrefix),
-      isSiteOrigin,
-      'Enter an absolute http(s) origin without a path, query, or fragment.',
+      isUrlBase,
+      'Enter an absolute http(s) address without a query or fragment.',
     );
     if (!hasPhotos) imageUrlPrefix = undefined;
-    // Links already fall back to the photo address's origin.
-    else if (originOf(listingUrlOrigin) === originOf(imageUrlPrefix)) listingUrlOrigin = undefined;
+    // Links already fall back to the photo address's origin, but not to a folder.
+    else if (
+      listingUrlOrigin &&
+      new URL(listingUrlOrigin).pathname === '/' &&
+      originOf(listingUrlOrigin) === originOf(imageUrlPrefix)
+    ) {
+      listingUrlOrigin = undefined;
+    }
   }
 
   return {
@@ -74,4 +80,12 @@ export function formatPhotoAddressPreview(sampleImageUrl: string | undefined): s
     ? `\nExample photo address from your data: ${sampleImageUrl}\n` +
         'Open it in a browser. If the photo does not load, rerun `npm run setup` and change the photo base address.'
     : '\nNo photo address to preview: none of the sampled listings has one that resolves.';
+}
+
+/** One resolved product link from the merchant's own rows, shown before saving. */
+export function formatListingLinkPreview(sampleListingUrl: string | undefined): string {
+  return sampleListingUrl
+    ? `\nExample product link from your data: ${sampleListingUrl}\n` +
+        'Open it in a browser. If the page does not load, rerun `npm run setup` and change the product link address.'
+    : '\nNo product link to preview: none of the sampled listings has one that resolves.';
 }

@@ -7,6 +7,7 @@ import type { InventoryResourceConfig, UnknownStatusPolicy } from '../config/con
 import type { DatabaseAdapter, QueryCondition } from '../db/adapter.interface.js';
 import {
   getImageValueProblems,
+  getSampleListingUrl,
   getUnservableListingUrlValues,
   hasUnreadableUpdatedAtText,
   getMappedImageValues,
@@ -213,6 +214,8 @@ export interface InventoryResourceProbeResult {
   unsearchableRelations: string[];
   /** One resolved photo address from the sampled rows, for setup to show. */
   sampleImageUrl?: string;
+  /** One resolved product link from the sampled rows, for setup to show. */
+  sampleListingUrl?: string;
   /**
    * The first sampled listing that passes the wire contract, as customers would
    * see it. Setup prints it; health responses never include it.
@@ -497,6 +500,8 @@ export async function probeInventoryResource(
   // A photo joined to the configured base shows the merchant whether it is right,
   // so it replaces an already-absolute sample.
   let sampleImage: { url: string; joined: boolean } | undefined;
+  // A link joined to the configured address replaces an already-absolute one too.
+  let sampleLink: { url: string; joined: boolean } | undefined;
   const unservableListingUrlIds: string[] = [];
   const unreadableUpdatedAtIds: string[] = [];
   let sampleListing: ConnectorInventoryItem | undefined;
@@ -533,6 +538,10 @@ export async function probeInventoryResource(
           const joined = resolved.find((url) => !absolute.includes(url));
           const url = joined ?? sampleImage?.url ?? resolved[0];
           if (url) sampleImage = { url, joined: joined !== undefined };
+        }
+        if (!sampleLink?.joined) {
+          const link = getSampleListingUrl(row, resourceConfig);
+          if (link && (link.joined || !sampleLink)) sampleLink = link;
         }
         if (getUnservableListingUrlValues(row, resourceConfig).length > 0) {
           unservableListingUrlIds.push(externalId);
@@ -597,6 +606,7 @@ export async function probeInventoryResource(
       unreadableUpdatedAtIds,
       unsearchableRelations: getUnsearchableRelationNames(resourceConfig),
       ...(sampleImage ? { sampleImageUrl: sampleImage.url } : {}),
+      ...(sampleLink ? { sampleListingUrl: sampleLink.url } : {}),
       ...(sampleListing ? { sampleListing } : {}),
     };
 
@@ -623,6 +633,7 @@ export async function probeInventoryResource(
     unreadableUpdatedAtIds,
     unsearchableRelations: getUnsearchableRelationNames(resourceConfig),
     ...(sampleImage ? { sampleImageUrl: sampleImage.url } : {}),
+    ...(sampleLink ? { sampleListingUrl: sampleLink.url } : {}),
     ...(sampleListing ? { sampleListing } : {}),
   };
 }
@@ -761,7 +772,7 @@ export function formatUnservableListingUrlWarning(
   return (
     `Inventory sample rows have listing URLs that are not absolute http(s) URLs: ${ids}. ` +
     'Those listings get no customer link. For a relative path, set resources.inventory.listingUrlOrigin ' +
-    'to the public site origin. A `handle` is never joined to it, so map a permalink column instead ' +
+    'to the public site origin, or to the product-page folder for bare slugs. A `handle` is never joined to it, so map a permalink column instead ' +
     '(rerun `npm run setup`). Or set a listing URL template in Kasbly.'
   );
 }
