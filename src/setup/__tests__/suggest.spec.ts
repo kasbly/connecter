@@ -1357,6 +1357,21 @@ describe('suggestSearchableColumns', () => {
     },
   );
 
+  it('suggests enum columns by the same names as text, not extension types (#45754)', () => {
+    const enumCol = (name: string) => ({ ...col(name, 'USER-DEFINED'), isEnum: true });
+    const columns = [
+      enumCol('category'),
+      enumCol('color'),
+      enumCol('mood'),
+      col('brand', 'USER-DEFINED'),
+    ];
+
+    expect(suggestSearchableColumns(columns).map((s) => s.columnName)).toEqual([
+      'category',
+      'color',
+    ]);
+  });
+
   it('returns empty for table with no text columns', () => {
     const columns = [col('id', 'integer', true), col('price', 'numeric'), col('year', 'integer')];
     expect(suggestSearchableColumns(columns)).toEqual([]);

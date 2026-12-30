@@ -739,7 +739,8 @@ export function formatUnservableImageWarning(unservableImageIds: readonly string
     'If the values are relative paths or bare filenames, set resources.inventory.imageUrlPrefix to the public address the photos ' +
     'are served from, including any folder, such as https://shop.example.com/media/ (rerun `npm run setup`). ' +
     'A prefix cannot help numeric ids or objects without a src/url/href/path string: ' +
-    'map a column of URL strings (or {"src": "..."} objects) to images instead.'
+    'map a column of URL strings (or {"src": "..."} objects) to images instead. ' +
+    'Several file names in one value must be separated by | or a line break, not a comma.'
   );
 }
 

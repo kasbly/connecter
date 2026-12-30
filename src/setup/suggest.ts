@@ -1635,7 +1635,7 @@ export function isTagListColumn(
 
 /**
  * Suggest columns good for full-text ILIKE search.
- * Prefers text columns whose names match common searchable patterns.
+ * Prefers text and enum columns whose names match common searchable patterns.
  */
 export function suggestSearchableColumns(
   columns: IntrospectedColumn[],
@@ -1643,7 +1643,8 @@ export function suggestSearchableColumns(
   const suggestions: SearchableColumnSuggestion[] = [];
 
   for (const col of columns) {
-    if (!isTextColumn(col) && !col.translationLanguages) continue;
+    // The live search casts an enum to text. Other USER-DEFINED (extension) types stay out.
+    if (!isTextColumn(col) && col.isEnum !== true && !col.translationLanguages) continue;
 
     const { stem } = splitColumnLanguage(col.name);
     const matchesPattern = SEARCHABLE_PATTERNS.some((p) => p.test(col.name) || p.test(stem));

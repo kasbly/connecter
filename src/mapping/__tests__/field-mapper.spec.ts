@@ -1502,6 +1502,39 @@ describe('getImageValueProblems', () => {
   });
 });
 
+describe('several photo links in one text value (#45755)', () => {
+  const links = ['https://s.com/a.jpg', 'https://s.com/b.jpg'];
+  const prefix = 'https://shop.example.com/media/';
+
+  it.each([', ', ',', '\n', '\r\n', '|', ' | '])('splits links separated by %j', (separator) => {
+    const value = links.join(separator);
+    expect(normalizeImageUrls(value)).toEqual(links);
+    expect(getImageValueProblems([value])).toEqual({ malformed: [], unservable: [] });
+  });
+
+  it('keeps one link that contains a comma whole', () => {
+    const link = 'https://cdn.example/w_300,h_200/a.jpg?tags=x,y';
+    expect(normalizeImageUrls(link)).toEqual([link]);
+    expect(getImageValueProblems([link]).unservable).toEqual([]);
+  });
+
+  it('joins each piped file name to the prefix', () => {
+    expect(normalizeImageUrls('a.jpg|b.jpg', prefix)).toEqual([`${prefix}a.jpg`, `${prefix}b.jpg`]);
+  });
+
+  it('reports comma-joined relative file names instead of guessing', () => {
+    expect(normalizeImageUrls('a.jpg,b.jpg', prefix)).toEqual([]);
+    expect(getImageValueProblems(['a.jpg,b.jpg'], prefix).unservable).toHaveLength(1);
+    expect(normalizeImageUrls('Front, left.jpg', prefix)).toEqual([`${prefix}Front, left.jpg`]);
+  });
+
+  it('reports a bad entry beside a good link', () => {
+    const value = `${links[0]}|b.jpg`;
+    expect(normalizeImageUrls(value)).toEqual([links[0]]);
+    expect(getImageValueProblems([value]).unservable).toHaveLength(1);
+  });
+});
+
 describe('getRelationConfigs', () => {
   it('returns empty array when no relations', () => {
     expect(getRelationConfigs(baseConfig)).toEqual([]);

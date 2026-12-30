@@ -1793,7 +1793,11 @@ export async function runWizard(): Promise<void> {
   const suggestedSearchNames = new Set(searchSuggestions.map((s) => s.columnName));
   const searchColumnChoices = selectedTable.columns
     .filter(
-      (column) => isTextColumn(column) || isTagListColumn(column) || column.translationLanguages,
+      (column) =>
+        isTextColumn(column) ||
+        column.isEnum === true ||
+        isTagListColumn(column) ||
+        column.translationLanguages,
     )
     .filter((column) => !column.isPrimaryKey || suggestedSearchNames.has(column.name))
     .map((c) => c.name);

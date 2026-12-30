@@ -197,6 +197,15 @@ function collectImageValueProblems(
     return;
   }
 
+  const parts = splitImageValues(trimmed);
+  if (parts.length > 1) {
+    // Judge each link alone, so one good link cannot hide a bad one beside it.
+    parts.forEach((part, index) => {
+      collectImageValueProblems(part, `${path}[${index}]`, problems, imageUrlPrefix);
+    });
+    return;
+  }
+
   if (!normalizeImageUrls(trimmed, imageUrlPrefix).length) {
     problems.unservable.push(
       `${path}: image values must be absolute http(s) URLs (got ${JSON.stringify(trimmed)})`,
@@ -796,6 +805,22 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** `|` or a line break; a comma only when a new web link follows it (as in CSV import, #45689). */
+const IMAGE_SEPARATOR = /[|\r\n]|,(?=\s*https?:\/\/)/i;
+
+/**
+ * A comma right after an image file name, as in `a.jpg,b.jpg`. It may be a list
+ * or part of one name, so the value is neither split nor joined to the prefix.
+ */
+const RELATIVE_FILE_LIST = /\.(?:avif|gif|jpe?g|png|webp)\s*,/i;
+
+function splitImageValues(value: string): string[] {
+  return value
+    .split(IMAGE_SEPARATOR)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
 /** The first non-blank string under a well-known URL key of an image object. */
 function findImageObjectUrl(
   value: Record<string, unknown>,
@@ -809,7 +834,8 @@ function findImageObjectUrl(
 
 /**
  * Normalize a configured image field from PostgreSQL (which returns text arrays
- * as JavaScript arrays), a JSON array, or one URL into non-empty string URLs.
+ * as JavaScript arrays), a JSON array, or one string holding one or several
+ * separated URLs into non-empty string URLs.
  * Object entries such as `{"src": "...", "alt": "..."}` (a Woo/Magento-shaped
  * jsonb column) contribute their `src`/`url`/`href`/`path` string, which then
  * follows the same absolute / `imageUrlPrefix` rules as a plain string (#32982).
@@ -840,10 +866,16 @@ export function normalizeImageUrls(value: unknown, imageUrlPrefix?: string): str
     }
   }
 
+  const parts = splitImageValues(url);
+  if (parts[0] !== url) {
+    return parts.flatMap((part) => normalizeImageUrls(part, imageUrlPrefix));
+  }
+
   if (/^https?:\/\//i.test(url)) return [url];
 
   const prefix = getUrlPrefix(imageUrlPrefix);
   if (!prefix || url.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(url)) return [];
+  if (RELATIVE_FILE_LIST.test(url)) return [];
 
   if (url.startsWith('/')) return [`${prefix}${url}`];
   return [`${prefix}/${url}`];

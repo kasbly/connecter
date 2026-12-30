@@ -1357,8 +1357,8 @@ describe('runWizard', () => {
     );
     promptMocks.checkbox.mockImplementation(({ message, choices }) => {
       if (message.startsWith('Which columns should be searchable')) {
-        expect(choices.map((choice: { value: string }) => choice.value)).not.toContain('currency');
-        expect(choices.map((choice: { value: string }) => choice.value)).not.toContain('category');
+        expect(choices).toContainEqual(expect.objectContaining({ value: 'currency' }));
+        expect(choices).toContainEqual(expect.objectContaining({ value: 'category' }));
         return Promise.resolve(['title']);
       }
       return Promise.resolve([]);
@@ -4929,7 +4929,7 @@ describe('runWizard', () => {
   describe('hand-written inventory configuration on a rerun', () => {
     const rerunWithBaseFilter = async (
       baseFilter: string,
-      extraColumns: Array<{ name: string; type: string }>,
+      extraColumns: Array<{ name: string; type: string; isEnum?: boolean }>,
       confirmAnswer: (message: string, fallback: boolean) => boolean = (_message, fallback) =>
         fallback,
       options: {
@@ -5187,6 +5187,43 @@ describe('runWizard', () => {
       );
 
       expect(baseFilter).toBe('"published" = true AND "stock" > 0 AND "deleted_at" IS NULL');
+    });
+
+    describe('enum search columns (#45754)', () => {
+      const enumColumns = [
+        { name: 'category', type: 'USER-DEFINED', isEnum: true },
+        { name: 'mood', type: 'USER-DEFINED', isEnum: true },
+        { name: 'location', type: 'USER-DEFINED' },
+      ];
+      const searchChoices = () =>
+        promptMocks.checkbox.mock.calls.find(([prompt]) =>
+          prompt.message.startsWith('Which columns should be searchable'),
+        )?.[0].choices;
+
+      it('offers them and preselects a category on a first run', async () => {
+        const { searchableColumns } = await rerunWithBaseFilter('', enumColumns, undefined, {
+          configTable: 'old_products',
+          acceptSearchAndFilterDefaults: true,
+        });
+
+        expect(searchChoices()).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ value: 'category', checked: true }),
+            expect.objectContaining({ value: 'mood', checked: false }),
+          ]),
+        );
+        expect(searchChoices()).not.toContainEqual(expect.objectContaining({ value: 'location' }));
+        expect(searchableColumns).toContain('"category"');
+      });
+
+      it('keeps a saved enum column on a rerun', async () => {
+        const { searchableColumns } = await rerunWithBaseFilter('', enumColumns, undefined, {
+          extraYaml: ['    searchableColumns:', '      - mood'],
+          acceptSearchAndFilterDefaults: true,
+        });
+
+        expect(searchableColumns).toEqual(['"mood"']);
+      });
     });
 
     describe('safety defaults when the rerun picks another table (#43245)', () => {
