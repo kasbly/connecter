@@ -487,6 +487,23 @@ describe('inventory routes', () => {
     await app.close();
   });
 
+  it.each([undefined, 'catalog'])(
+    'passes baseFilter to list and item reads (schema %s)',
+    async (schema) => {
+      const dbAdapter = createMockDbAdapter();
+      const app = Fastify();
+      const resourceConfig = { ...testConfig, schema, baseFilter: 'published = true' };
+      registerInventoryRoutes(app, { dbAdapter, resourceConfig });
+
+      await app.inject({ method: 'GET', url: '/inventory' });
+      await app.inject({ method: 'GET', url: '/inventory/1' });
+
+      expect(vi.mocked(dbAdapter.query).mock.calls[0]?.[4]).toBe('published = true');
+      expect(vi.mocked(dbAdapter.queryById).mock.calls[0]?.[3]).toBe('published = true');
+      await app.close();
+    },
+  );
+
   it('GET /inventory does not hide unrelated database errors', async () => {
     const mockAdapter = createMockDbAdapter({
       query: vi.fn().mockRejectedValue(new Error('connection lost')),
@@ -1948,6 +1965,36 @@ describe('inventory routes', () => {
       expect.objectContaining({ schema: 'catalog' }),
     );
 
+    await app.close();
+  });
+
+  it("passes a relation's own schema, filter and through on both routes (#45970)", async () => {
+    const photo = {
+      schema: 'media',
+      filter: 'is_public = true',
+      through: { table: 'Photo', column: 'photoId', key: 'id' },
+    };
+    const images = { table: 'ProductPhoto', foreignKey: 'productId', referenceKey: 'id' };
+    const row = { id: '1', name: 'Test Item', price: 99.99, updatedAt: '2026-02-01T00:00:00Z' };
+    const queryRelation = vi.fn().mockResolvedValue(new Map());
+    const app = Fastify();
+    registerInventoryRoutes(app, {
+      dbAdapter: createMockDbAdapter({
+        query: vi.fn().mockResolvedValue({ rows: [row], total: 1 }),
+        queryById: vi.fn().mockResolvedValue(row),
+        queryRelation,
+      }),
+      resourceConfig: {
+        ...testConfig,
+        schema: 'shop',
+        relations: { images: { ...images, ...photo, fields: { url: 'url' } } },
+      },
+    });
+
+    await app.inject({ method: 'GET', url: '/inventory' });
+    await app.inject({ method: 'GET', url: '/inventory/1' });
+
+    expect(queryRelation.mock.calls).toMatchObject([[photo], [photo]]);
     await app.close();
   });
 

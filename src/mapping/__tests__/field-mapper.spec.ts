@@ -691,6 +691,31 @@ describe('mapRowToInventoryItem', () => {
     expect(result.images).toEqual(['http://img1.jpg', 'http://img2.jpg']);
   });
 
+  it('resolves relative photo paths from a related table against imageUrlPrefix (#45971)', () => {
+    const config: InventoryResourceConfig = {
+      ...baseConfig,
+      imageUrlPrefix: 'https://cdn.example.com/media/',
+      relations: {
+        images: {
+          table: 'Image',
+          foreignKey: 'carId',
+          referenceKey: 'id',
+          fields: { url: 'url' },
+          imageUrlField: 'url',
+        },
+      },
+    };
+    const relationData = new Map([['images', new Map([['123', [{ url: 'products/a.jpg' }]]])]]);
+
+    const result = mapRowToInventoryItem(
+      { id: '123', title: 'Test', price: 100 },
+      config,
+      relationData,
+    );
+
+    expect(result.images).toEqual(['https://cdn.example.com/media/products/a.jpg']);
+  });
+
   it('merges images from every named image relation', () => {
     const configWithRelations: InventoryResourceConfig = {
       ...baseConfig,

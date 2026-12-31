@@ -6520,7 +6520,12 @@ describe('runWizard', () => {
       photoBase: 'https://shop.example.com/media/',
       savedLinkOrigin: 'https://shop.example.com/products/',
     },
-  ])('$label and previews one photo and link address before saving', async (testCase) => {
+    {
+      label: 'photos on a CDN folder keep a link folder on the shop host',
+      photoBase: 'https://cdn.example.com/media/',
+      savedLinkOrigin: 'https://shop.example.com/products/',
+    },
+  ])('$label, previews them before saving and keeps them on a rerun', async (testCase) => {
     const directory = mkdtempSync(join(tmpdir(), 'kasbly-connector-wizard-'));
     const previousDirectory = process.cwd();
     const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -6557,6 +6562,7 @@ describe('runWizard', () => {
       if (fieldMatch?.[1] === 'images') return Promise.resolve('image');
       return Promise.resolve('\0unmapped');
     });
+    let pressEnter = false;
     promptMocks.input.mockImplementation(
       ({ message, default: offered }: { message: string; default?: string }) => {
         if (message.startsWith('Host')) return Promise.resolve('database.example.com');
@@ -6567,10 +6573,10 @@ describe('runWizard', () => {
           return Promise.resolve('connector.merchant.example');
         }
         if (message.startsWith('Public base address for relative photo paths')) {
-          return Promise.resolve(testCase.photoBase);
+          return Promise.resolve(pressEnter ? offered : testCase.photoBase);
         }
         if (message.startsWith('Public address for relative product links')) {
-          return Promise.resolve(testCase.savedLinkOrigin ?? offered);
+          return Promise.resolve(pressEnter ? offered : (testCase.savedLinkOrigin ?? offered));
         }
         return Promise.resolve('reader');
       },
@@ -6580,7 +6586,7 @@ describe('runWizard', () => {
       Promise.resolve(!message.startsWith('Does this database require TLS')),
     );
     promptMocks.checkbox.mockResolvedValue([]);
-    vi.mocked(introspectDatabase).mockResolvedValueOnce({
+    const introspection: Awaited<ReturnType<typeof introspectDatabase>> = {
       db: db as never,
       result: {
         tables: [
@@ -6601,7 +6607,10 @@ describe('runWizard', () => {
         foreignKeys: [],
       },
       retriedWithTls: false,
-    });
+    };
+    vi.mocked(introspectDatabase)
+      .mockResolvedValueOnce(introspection)
+      .mockResolvedValueOnce(introspection);
 
     try {
       process.chdir(directory);
@@ -6617,6 +6626,15 @@ describe('runWizard', () => {
       expect(consoleLog).toHaveBeenCalledWith(
         expect.stringContaining('https://shop.example.com/products/blue-shirt'),
       );
+
+      pressEnter = true;
+      await runWizard();
+      const { inventory } = loadExistingSetupConfig(
+        join(directory, 'connector.config.yml'),
+        join(directory, '.env'),
+      ).resources;
+      expect(inventory.imageUrlPrefix).toBe(testCase.photoBase);
+      expect(inventory.listingUrlOrigin).toBe(testCase.savedLinkOrigin);
     } finally {
       consoleLog.mockRestore();
       process.chdir(previousDirectory);
@@ -10923,6 +10941,26 @@ describe('runWizard lookup tables (#44260)', () => {
       const replaced = await runProducts({ 'Publish brands.name': true });
       expect(replaced.relations).not.toHaveProperty('brands__id');
       expect(replaced.relations?.['brands__brand_id']).toEqual(brandLookup);
+    }));
+
+  it('keeps the operating settings a merchant changed when setup is rerun (#45972)', () =>
+    inTempDirectory(async () => {
+      type Saved = Record<'server' | 'database' | 'rateLimit' | 'audit', object>;
+      const read = () => yaml.load(readFileSync('connector.config.yml', 'utf8')) as Saved;
+      await runProducts();
+      const saved = read();
+      Object.assign(saved.server, { host: '127.0.0.1' });
+      Object.assign(saved.database, { statementTimeoutMs: 30_000, pool: { min: 1, max: 4 } });
+      Object.assign(saved.rateLimit, { maxRequests: 500 });
+      Object.assign(saved.audit, { retentionDays: 365 });
+      writeFileSync('connector.config.yml', yaml.dump(saved));
+
+      await runProducts();
+      const rerun = read();
+      expect(rerun.server).toEqual(saved.server);
+      expect(rerun.database).toEqual(saved.database);
+      expect(rerun.rateLimit).toEqual(saved.rateLimit);
+      expect(rerun.audit).toEqual(saved.audit);
     }));
 });
 
