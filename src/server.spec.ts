@@ -475,6 +475,46 @@ describe('onResponse audit hook', () => {
       await rm(auditDir, { recursive: true, force: true });
     }
   });
+
+  it('records the forwarded caller IP and the item count for list and detail reads (#45975)', async () => {
+    const auditDir = await mkdtemp(join(tmpdir(), 'kasbly-connector-audit-'));
+    const auditFile = join(auditDir, 'audit.log');
+    const config = buildConfig(auditFile);
+    const row = { id: '1', title: 'Sedan', price: 1000 };
+    const app = await buildApp({
+      config: { ...config, server: { ...config.server, trustedProxies: '127.0.0.1' } },
+      dbAdapter: {
+        ...buildHealthyAdapter(),
+        query: vi.fn().mockResolvedValue({ rows: [row], total: 1, totalIsCapped: false }),
+        queryById: vi.fn().mockResolvedValue(row),
+      },
+    });
+    try {
+      for (const url of ['/inventory', '/inventory/1']) {
+        const response = await app.inject({
+          method: 'GET',
+          url,
+          headers: { 'x-api-key': 'test-key', 'x-forwarded-for': '203.0.113.9' },
+        });
+        expect(response.statusCode).toBe(200);
+      }
+    } finally {
+      await app.close();
+    }
+
+    try {
+      const entries = (await readFile(auditFile, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as AuditEntry);
+      expect(entries).toEqual([
+        expect.objectContaining({ path: '/inventory', ip: '203.0.113.9', items: 1 }),
+        expect.objectContaining({ path: '/inventory/1', ip: '203.0.113.9', items: 1 }),
+      ]);
+    } finally {
+      await rm(auditDir, { recursive: true, force: true });
+    }
+  });
 });
 
 // #26697: `/health` is the one route the API-key guard deliberately skips

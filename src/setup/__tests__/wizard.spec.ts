@@ -10896,8 +10896,15 @@ describe('runWizard lookup tables (#44260)', () => {
       const query = buildQuery({ 'filter.make': 'Nike', 'filter.category': 'Bags' }, inventory);
       expect(query.ignoredFilters).toEqual([]);
 
+      // A filter written by hand has to outlive the rerun (#45974).
+      const saved = yaml.load(readFileSync('connector.config.yml', 'utf8')) as {
+        resources: { inventory: InventoryResourceConfig };
+      };
+      saved.resources.inventory.relations!['brands__brand_id']!.filter = '"name" <> \'Hidden\'';
+      writeFileSync('connector.config.yml', yaml.dump(saved));
+
       const rerun = await runProducts();
-      expect(rerun.relations).toEqual(inventory.relations);
+      expect(rerun.relations).toEqual(saved.resources.inventory.relations);
     }));
 
   it('names the id columns it leaves out when declined, and a rerun stays declined', () =>
@@ -11496,8 +11503,15 @@ describe('runWizard join tables (#44472)', () => {
       const query = buildQuery({ 'filter.category': 'Bags', 'filter.tags': 'red' }, inventory);
       expect(query.ignoredFilters).toEqual([]);
 
+      // A filter written by hand has to outlive the rerun (#45974).
+      const saved = yaml.load(readFileSync('connector.config.yml', 'utf8')) as {
+        resources: { inventory: InventoryResourceConfig };
+      };
+      saved.resources.inventory.relations!['product_media__media_id']!.filter = '"position" > 0';
+      writeFileSync('connector.config.yml', yaml.dump(saved));
+
       const rerun = await runProducts();
-      expect(rerun.relations).toEqual(inventory.relations);
+      expect(rerun.relations).toEqual(saved.resources.inventory.relations);
     }));
 
   it('notes what a declined table leaves out, and a rerun stays declined', () =>
