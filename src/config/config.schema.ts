@@ -213,6 +213,7 @@ const inventoryResourceObjectSchema = z.object({
   filterableColumns: z.record(z.string(), filterableColumnSchema).optional(),
   skippedLookups: z.array(z.string()).optional(),
   skippedJoins: z.array(z.string()).optional(),
+  skippedRelations: z.array(z.string()).optional(),
   relations: z
     .record(z.string(), relationSchema)
     .superRefine((relations, ctx) => {

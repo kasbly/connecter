@@ -19,6 +19,7 @@ import {
   normalizeStatusValue,
   STATUS_VALUE_BTRIM_CHARS_SQL,
   statusValueCaseFoldSql,
+  trimStatusValue,
 } from '../mapping/field-mapper.js';
 import {
   isoTextInstantExpression,
@@ -270,9 +271,22 @@ function searchableTextMatch(column: string, term?: string, turkicCasing?: boole
   return foldedIlike(text, term, turkicCasing);
 }
 
+/**
+ * An expression as text without the space, `\r` or NBSP padding CSV and Excel
+ * imports leave behind, which an exact match would otherwise miss (#46217).
+ */
+function trimmedTextSql(expression: string): string {
+  return `btrim(${defaultCollationTextSql(expression)}, ${STATUS_VALUE_BTRIM_CHARS_SQL})`;
+}
+
+/** The bound side of a filter match, trimmed like {@link trimmedTextSql}. */
+function filterLikePattern(value: unknown): string {
+  return escapeLikePattern(trimStatusValue(String(value)));
+}
+
 /** `type: string` filter predicate; `::text` covers enum/uuid/date columns. */
 function stringFilterMatch(column: string, term?: string, turkicCasing?: boolean): string {
-  const text = defaultCollationTextSql(escapeRawFragmentPlaceholders(column));
+  const text = trimmedTextSql(escapeRawFragmentPlaceholders(column));
   return foldedIlike(text, term, turkicCasing);
 }
 
@@ -516,7 +530,7 @@ export class PostgresAdapter implements DatabaseAdapter {
         const matchesBlank = normalizedValues.some((value) => value === '');
         const placeholders = normalizedValues.map(() => '?').join(', ');
         const column = escapeRawFragmentPlaceholders(condition.column);
-        const trimmed = `btrim(${defaultCollationTextSql(column)}, ${STATUS_VALUE_BTRIM_CHARS_SQL})`;
+        const trimmed = trimmedTextSql(column);
         const comparison = `${statusValueCaseFoldSql(trimmed)} ${condition.operator} (${placeholders})`;
         const includeNull = condition.operator === 'IN' ? matchesBlank : !matchesBlank;
         queryBuilder = queryBuilder.whereRaw(
@@ -526,11 +540,11 @@ export class PostgresAdapter implements DatabaseAdapter {
         continue;
       }
       if (condition.operator === 'ANY ILIKE') {
-        const text = defaultCollationTextSql('"__kasbly_any".value');
+        const text = trimmedTextSql('"__kasbly_any".value');
         queryBuilder = queryBuilder.whereRaw(
           `EXISTS (SELECT 1 FROM (${escapeRawFragmentPlaceholders(condition.column)}) AS "__kasbly_any" ` +
             `WHERE ${foldedIlike(text, String(condition.value), turkicCasing)})`,
-          [escapeLikePattern(condition.value)],
+          [filterLikePattern(condition.value)],
         );
         continue;
       }
@@ -543,7 +557,7 @@ export class PostgresAdapter implements DatabaseAdapter {
       // `42883` (#26694).
       if (condition.operator === '=' && typeof condition.value === 'string') {
         const match = stringFilterMatch(condition.column, condition.value, turkicCasing);
-        queryBuilder = queryBuilder.whereRaw(match, [escapeLikePattern(condition.value)]);
+        queryBuilder = queryBuilder.whereRaw(match, [filterLikePattern(condition.value)]);
         continue;
       }
       // A column known not to be text is compared directly: the CASE forms below

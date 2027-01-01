@@ -5690,6 +5690,30 @@ describe('runWizard', () => {
         expect(relations?.manual).toEqual(savedRelations.manual);
       });
 
+      it('orders photos by position on a first setup when accepting defaults', async () => {
+        const { relations } = await rerunWithBaseFilter('', [], undefined, {
+          relatedTables: [relatedTables[2]!],
+          foreignKeys: [foreignKeys[1]!],
+        });
+        expect(relations?.product_images__product_id?.orderBy).toEqual({
+          column: '"position"',
+          direction: 'asc',
+        });
+      });
+
+      it('keeps a saved photo relation without ordering unordered on a rerun', async () => {
+        const { orderBy: _orderBy, ...photos } = savedRelations.photos!;
+        const { relations } = await rerunWithBaseFilter('', [], undefined, {
+          extraYaml: relationYaml({ photos }),
+          relatedTables: [relatedTables[2]!],
+          foreignKeys: [foreignKeys[1]!],
+        });
+        expect(promptMocks.confirm).toHaveBeenCalledWith(
+          expect.objectContaining({ message: 'Order images by position?', default: false }),
+        );
+        expect(relations?.photos).not.toHaveProperty('orderBy');
+      });
+
       it('reserves an unprompted relation name before publishing a new suggested relation', async () => {
         const manual = { ...savedRelations.manual!, publishAs: 'product_features' };
         const { relations } = await rerunWithBaseFilter(
@@ -11578,8 +11602,12 @@ describe('runWizard with photos the listing points at (#44690)', () => {
     })),
   });
 
-  /** Accepts every default. */
-  async function setUp(tables: IntrospectedTable[], keys: [string, string, string][]) {
+  /** Accepts every default except the confirmations named in `answers`. */
+  async function setUp(
+    tables: IntrospectedTable[],
+    keys: [string, string, string][],
+    answers: Record<string, boolean> = {},
+  ) {
     const db = Object.assign(vi.fn(), {
       destroy: vi.fn().mockResolvedValue(undefined),
       withSchema: vi.fn(() => ({
@@ -11612,7 +11640,8 @@ describe('runWizard with photos the listing points at (#44690)', () => {
       ({ message, default: fallback }: { message: string; default?: boolean }) => {
         if (message.startsWith('Does this database require TLS')) return Promise.resolve(false);
         if (message.startsWith('Existing connector configuration')) return Promise.resolve(true);
-        return Promise.resolve(fallback ?? false);
+        const answer = Object.entries(answers).find(([start]) => message.startsWith(start))?.[1];
+        return Promise.resolve(answer ?? fallback ?? false);
       },
     );
     promptMocks.checkbox.mockImplementation(
@@ -11740,6 +11769,48 @@ describe('runWizard with photos the listing points at (#44690)', () => {
           default: '\0none',
         }),
       );
+    }));
+
+  it('keeps a declined photo table out on a rerun, but offers a new one by default', () =>
+    inTempDirectory(async () => {
+      const photos = (name: string) => table(name, 'id', 'product_id', 'url');
+      const tables = [products(), photos('product_images'), photos('product_inspection_photos')];
+      const keys: [string, string, string][] = [
+        ['product_images', 'product_id', 'products'],
+        ['product_inspection_photos', 'product_id', 'products'],
+      ];
+      const prompt = (name: string) => `Add relation: ${name} (images, FK: product_id)?`;
+
+      const first = await setUp(tables, keys, { [prompt('product_inspection_photos')]: false });
+      expect(Object.keys(first.relations!)).toEqual(['product_images__product_id']);
+      expect(first.skippedRelations).toEqual(['product_inspection_photos__product_id']);
+
+      const withGallery = [...tables, photos('product_gallery')];
+      const withGalleryKey: typeof keys = [...keys, ['product_gallery', 'product_id', 'products']];
+      // The second pass checks that the answer outlives more than one rerun.
+      for (let pass = 0; pass < 2; pass++) {
+        const rerun = await setUp(withGallery, withGalleryKey);
+        expect(promptMocks.confirm).toHaveBeenCalledWith({
+          message: prompt('product_inspection_photos'),
+          default: false,
+        });
+        expect(Object.keys(rerun.relations!).sort()).toEqual([
+          'product_gallery__product_id',
+          'product_images__product_id',
+        ]);
+        expect(rerun.skippedRelations).toEqual(first.skippedRelations);
+      }
+    }));
+
+  it('keeps declined listing-key photos out on a rerun', () =>
+    inTempDirectory(async () => {
+      const tables = [products('image_id'), table('media', 'id', 'url')];
+      const keys: [string, string, string][] = [['products', 'image_id', 'media']];
+      await setUp(tables, keys, { 'Add relation: media': false });
+
+      const rerun = await setUp(tables, keys);
+      expect(rerun.relations).toBeUndefined();
+      expect(rerun.skippedRelations).toEqual(['media__id__image_id']);
     }));
 });
 

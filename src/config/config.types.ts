@@ -173,6 +173,8 @@ export interface InventoryResourceConfig {
   skippedLookups?: string[];
   /** Join tables whose far side the merchant declined, as `table__column`. */
   skippedJoins?: string[];
+  /** Photo tables the merchant declined, as `table__foreignKey` (plus the listing column). */
+  skippedRelations?: string[];
 }
 
 export interface ResourcesConfig {

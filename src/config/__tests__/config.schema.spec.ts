@@ -242,6 +242,7 @@ describe('connectorConfigSchema inventory fields', () => {
               },
             },
             skippedJoins: ['product_media__media_id'],
+            skippedRelations: ['product_inspection_photos__product_id'],
           },
         },
       }).resources.inventory;
@@ -250,6 +251,7 @@ describe('connectorConfigSchema inventory fields', () => {
     expect(parse('"product_id"')).toMatchObject({
       relations: { tags: { through: { table: 'tags' } } },
       skippedJoins: ['product_media__media_id'],
+      skippedRelations: ['product_inspection_photos__product_id'],
     });
     expect(() => parse('lower(product_id)')).toThrow(/must each name one column/);
   });

@@ -983,7 +983,8 @@ async function collectConfiguredRelation(options: {
       const defaultDirection = /^is_?primary$/i.test(orderColumn.name) ? 'desc' : 'asc';
       const useOrder = await confirm({
         message: `Order images by ${orderColumn.name}?`,
-        default: Boolean(existingRelation?.orderBy),
+        // First setup: the merchant's own order. A rerun keeps the saved answer.
+        default: existingRelation ? Boolean(existingRelation.orderBy) : true,
       });
       if (useOrder) {
         relation['orderBy'] = relation.orderBy ?? {
@@ -2139,6 +2140,7 @@ export async function runWizard(): Promise<void> {
       saved.find(([, relation]) => unquoteIdentifier(relation.referenceKey) === column);
     return referencing(toColumn) ?? referencing(idColumn);
   };
+  const skippedRelations: string[] = [];
   for (const suggestion of relationSuggestions) {
     const relTable = result.tables.find((t) => t.name === suggestion.table);
     if (!relTable || joins.replacedTables.has(suggestion.table)) continue;
@@ -2155,10 +2157,21 @@ export async function runWizard(): Promise<void> {
     const join = suggestion.fromListing
       ? `${selectedTableName}.${suggestion.toColumn} -> ${suggestion.table}.${suggestion.foreignKeyColumn}`
       : suggestion.foreignKeyColumn;
+    // Two listing columns can point at one photo table, so the listing column
+    // is part of that answer's identity.
+    const skipKey = [
+      suggestion.table,
+      suggestion.foreignKeyColumn,
+      ...(suggestion.fromListing ? [suggestion.toColumn] : []),
+    ].join('__');
+    const declinedBefore = sameTable && existingInventory.skippedRelations?.includes(skipKey);
     const addRelation = await confirm({
       message: `Add relation: ${suggestion.table} (${suggestion.relationType}, FK: ${join})?`,
-      default: Boolean(existingRelationEntry) || suggestion.confidence !== 'low',
+      default:
+        Boolean(existingRelationEntry) || (!declinedBefore && suggestion.confidence !== 'low'),
     });
+    // Other tables default to No anyway; only a declined photo table needs saving.
+    if (!addRelation && suggestion.relationType === 'images') skippedRelations.push(skipKey);
 
     if (addRelation) {
       const configured = await collectConfiguredRelation({
@@ -2633,6 +2646,7 @@ export async function runWizard(): Promise<void> {
         ...(Object.keys(relations).length > 0 ? { relations } : {}),
         ...(skippedLookups.length > 0 ? { skippedLookups } : {}),
         ...(joins.skippedJoins.length > 0 ? { skippedJoins: joins.skippedJoins } : {}),
+        ...(skippedRelations.length > 0 ? { skippedRelations } : {}),
       },
     },
   };

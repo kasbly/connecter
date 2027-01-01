@@ -79,6 +79,10 @@ product_categories?" or "Use media.url as product photos, through product_media?
 Catalog facts (category, tags, brand, colour and the like) and photo tables default to
 Yes, anything else to No, and a rerun keeps your answers.
 
+The same applies to a table of photo rows (`product_images.product_id`). Declining one is
+saved as `skippedRelations`, so a rerun defaults it to No, while a photo table added since
+the last setup still defaults to Yes.
+
 Setup says when it cannot publish a join table: it links to more than one other table, a
 foreign key spans several columns, the other table has no name or photo URL column, or a
 `type` column means photos cannot be told apart from other files. Join tables without
